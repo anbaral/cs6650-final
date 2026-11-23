@@ -134,9 +134,19 @@ P("<b>Ankit Baral</b> (M.S. Computer Science, Northeastern, graduating Dec 2026)
   "His NLP and LLM work (fine-tuning BioBERT; a GPT-based honeypot tool shipped as a GitHub Action; LangChain) is the background for "
   "the Copilot. From his MathWorks internship he brings test engineering (system tests with near-100% coverage), which we use for the "
   "experiment harness and invariant audits.")
-P("<b>Soham Santra.</b> Owns the consistency-critical inventory core: sharding, leader/follower replication, epoch fencing, "
-  "seat holds, idempotency and failover. Also owns the consistency and failure-injection experiments. "
-  "<i>Brings: [Soham to add: 1–2 lines on relevant background, e.g. languages, systems courses, internships].</i>")
+P("<b>Soham Santra</b> (M.S. Computer Science, Northeastern, graduating Dec 2027). Owns the consistency-critical inventory core: "
+  "sharding, leader/follower replication, epoch fencing, seat holds, idempotency and failover. Also owns the consistency and "
+  "failure-injection experiments. <i>Brings:</i> a current Software Engineering Co-op at Xometry. There he removed recurring 409 "
+  "conflicts on a partner-transfer API by combining two writes into one atomic, idempotent, retry-on-conflict operation that recovers "
+  "on its own under concurrent load. That is the same problem our seat holds and replicated idempotency cache solve. He has hands-on "
+  "AWS and Terraform experience (EKS, RDS, S3), including a zero-downtime database right-sizing validated against 30 days of "
+  "CloudWatch metrics, which he will use to provision shard nodes across three AZs. He also set up his team's first SLOs and "
+  "burn-rate alerts, which informs our SLO alerting. He has written Go for the course assignments in Building Scalable Distributed "
+  "Systems, the language our prototype is built in. From his internship at Bhabha Atomic Research Centre he brings multithreaded C++ "
+  "systems work on Linux, which helps when reviewing lock ordering and concurrency in the replication code. He built a production "
+  "agentic alert-investigation system with Claude on AWS Bedrock, which makes him a natural reviewer for the Copilot (E6). His "
+  "deterministic, dependency-free testing work, such as the 19-fixture test suite in a hackathon project, carries over to our "
+  "invariant audits and failure-injection harness.")
 P("Each member is the <b>secondary owner</b> (reviewer and backup) of the other's components, so every component has two people who "
   "understand it. With only two of us, this is our main defence against one person being unavailable.")
 H2("1.3 Overview of experiments")
