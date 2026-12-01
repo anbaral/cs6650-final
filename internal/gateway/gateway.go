@@ -205,6 +205,14 @@ func (g *Gateway) monitor(gr *group) {
 		}
 		if ok {
 			misses = 0
+			gr.mu.Lock()
+			if gr.down { // an earlier failover found no quorum, but the leader is back
+				gr.down = false
+				gr.mu.Unlock()
+				g.event(gr.id, "leader_recovered", leaderURL)
+				continue
+			}
+			gr.mu.Unlock()
 			continue
 		}
 		misses++
@@ -216,9 +224,12 @@ func (g *Gateway) monitor(gr *group) {
 	}
 }
 
-// failover promotes the follower with the longest log (its log is a superset
-// of every other surviving replica's, because all received entries in the
-// same order from the same leader) under a strictly higher epoch.
+// failover promotes the most up-to-date reachable replica (highest last-entry
+// epoch, then longest log: Raft's election restriction) under a strictly
+// higher epoch. It refuses unless a majority of the group answers, because a
+// committed entry is only guaranteed to be on some majority; promoting from a
+// minority could silently drop it. The old leader is asked too: if it is alive
+// but merely stepped down, it can vote and even be re-promoted.
 func (g *Gateway) failover(gr *group) {
 	gr.mu.Lock()
 	gr.down = true
@@ -228,54 +239,100 @@ func (g *Gateway) failover(gr *group) {
 	g.reg.Counter("gateway_failovers_total", "leader failovers").Inc()
 
 	type cand struct {
-		i    int
-		last int64
-		ep   int64
+		i     int
+		last  int64
+		lastE int64
+		ep    int64
 	}
 	var best *cand
-	var alive []int
+	alive := 0
+	maxEpoch := int64(0)
 	c := &http.Client{Timeout: 300 * time.Millisecond}
-	for i, u := range gr.replicas {
-		if i == old {
+	better := func(a, b *cand) bool {
+		if a.lastE != b.lastE {
+			return a.lastE > b.lastE
+		}
+		if a.last != b.last {
+			return a.last > b.last
+		}
+		return b.i == old && a.i != old // on a tie, prefer moving off the suspected node
+	}
+	type stResp struct {
+		i         int
+		ok        bool
+		Role      string `json:"role"`
+		LastIndex int64  `json:"last_index"`
+		LastEpoch int64  `json:"last_epoch"`
+		Epoch     int64  `json:"epoch"`
+	}
+	// Ask every replica in parallel and decide as soon as a majority has
+	// answered: a candidate at least as up-to-date as any majority holds every
+	// committed entry, so a frozen replica cannot stall the failover.
+	need := len(gr.replicas)/2 + 1
+	ch := make(chan stResp, len(gr.replicas))
+	for i := range gr.replicas {
+		go func(i int, u string) {
+			r := stResp{i: i}
+			if resp, err := c.Get(u + "/status"); err == nil {
+				r.ok = json.NewDecoder(resp.Body).Decode(&r) == nil
+				resp.Body.Close()
+			}
+			ch <- r
+		}(i, gr.replicas[i])
+	}
+	for got := 0; got < len(gr.replicas) && alive < need; got++ {
+		st := <-ch
+		if !st.ok {
 			continue
 		}
-		resp, err := c.Get(u + "/status")
-		if err != nil {
-			continue
+		i, u := st.i, gr.replicas[st.i]
+		alive++
+		if st.Epoch > maxEpoch {
+			maxEpoch = st.Epoch
 		}
-		var st struct {
-			LastIndex int64 `json:"last_index"`
-			Epoch     int64 `json:"epoch"`
+		if i == old && st.Role == "leader" && st.Epoch >= gr.epoch {
+			// a slow heartbeat, not a dead leader: keep it
+			gr.mu.Lock()
+			gr.down = false
+			gr.mu.Unlock()
+			g.event(gr.id, "failover_cancelled", u+" answered as leader")
+			return
 		}
-		_ = json.NewDecoder(resp.Body).Decode(&st)
-		resp.Body.Close()
-		alive = append(alive, i)
-		if best == nil || st.LastIndex > best.last {
-			best = &cand{i, st.LastIndex, st.Epoch}
+		cd := &cand{i, st.LastIndex, st.LastEpoch, st.Epoch}
+		if best == nil || better(cd, best) {
+			best = cd
 		}
 	}
-	if best == nil || len(alive)+0 < 1 {
-		g.event(gr.id, "failover_failed", "no live follower")
+	if alive < need {
+		g.event(gr.id, "failover_failed", fmt.Sprintf("no quorum: %d/%d replicas reachable", alive, len(gr.replicas)))
+		g.reg.Counter("gateway_failover_refused_total", "failovers refused for lack of quorum").Inc()
+		return
+	}
+	if best == nil {
+		g.event(gr.id, "failover_failed", "no candidate")
 		return
 	}
 	gr.mu.RLock()
 	newEpoch := gr.epoch + 1
 	gr.mu.RUnlock()
-	if best.ep >= newEpoch {
-		newEpoch = best.ep + 1
+	if maxEpoch >= newEpoch {
+		newEpoch = maxEpoch + 1
 	}
+	// Every other replica, including the old leader, is a peer: if the old
+	// leader comes back it is fenced by the higher epoch, truncates any
+	// uncommitted tail, and catches up as a follower.
 	var peers []string
 	for i, u := range gr.replicas {
-		if i != best.i && i != old {
+		if i != best.i {
 			peers = append(peers, u)
 		}
 	}
-	// keep the old leader in the peer set too: if it comes back it will be
-	// fenced by the higher epoch and catch up as a follower.
-	peers = append(peers, gr.replicas[old])
 	body, _ := json.Marshal(map[string]any{"epoch": newEpoch, "peers": peers})
 	resp, err := c.Post(gr.replicas[best.i]+"/promote", "application/json", bytes.NewReader(body))
 	if err != nil || resp.StatusCode != 200 {
+		if resp != nil {
+			resp.Body.Close()
+		}
 		g.event(gr.id, "failover_failed", fmt.Sprint(err))
 		return
 	}
@@ -283,7 +340,7 @@ func (g *Gateway) failover(gr *group) {
 	gr.mu.Lock()
 	gr.leader, gr.epoch, gr.down = best.i, newEpoch, false
 	gr.mu.Unlock()
-	g.event(gr.id, "leader_promoted", fmt.Sprintf("%s epoch=%d last_index=%d", gr.replicas[best.i], newEpoch, best.last))
+	g.event(gr.id, "leader_promoted", fmt.Sprintf("%s epoch=%d last_index=%d last_epoch=%d", gr.replicas[best.i], newEpoch, best.last, best.lastE))
 }
 
 // ---------------- request path ----------------

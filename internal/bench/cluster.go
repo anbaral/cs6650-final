@@ -31,6 +31,7 @@ type Cluster struct {
 	LogDir     string
 	Groups     [][]string
 	procs      map[string]*exec.Cmd
+	args       map[string][]string
 	GatewayURL string
 }
 
@@ -38,7 +39,7 @@ func shardPort(s, r int) int { return 7200 + s*10 + r }
 
 func StartCluster(bin, logDir string, o ClusterOpts) (*Cluster, error) {
 	_ = os.MkdirAll(logDir, 0o755)
-	c := &Cluster{Opts: o, Bin: bin, LogDir: logDir, procs: map[string]*exec.Cmd{}, GatewayURL: "http://127.0.0.1:7100"}
+	c := &Cluster{Opts: o, Bin: bin, LogDir: logDir, procs: map[string]*exec.Cmd{}, args: map[string][]string{}, GatewayURL: "http://127.0.0.1:7100"}
 	for s := 0; s < o.Shards; s++ {
 		var urls []string
 		for r := 0; r < o.Replicas; r++ {
@@ -93,7 +94,8 @@ func StartCluster(bin, logDir string, o ClusterOpts) (*Cluster, error) {
 }
 
 func (c *Cluster) spawn(id string, args []string) error {
-	f, err := os.Create(filepath.Join(c.LogDir, id+".log"))
+	c.args[id] = args
+	f, err := os.OpenFile(filepath.Join(c.LogDir, id+".log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
 		return err
 	}
@@ -128,6 +130,37 @@ func (c *Cluster) Kill(shard, replica int) {
 		_, _ = p.Process.Wait()
 		delete(c.procs, id)
 	}
+}
+
+// Pause freezes a replica with SIGSTOP: it is alive but unresponsive, like a
+// long GC pause or a network partition. Resume (SIGCONT) brings it back with
+// all its in-memory state, still believing whatever role it had.
+func (c *Cluster) Pause(shard, replica int) {
+	if p := c.procs[fmt.Sprintf("s%dr%d", shard, replica)]; p != nil {
+		_ = p.Process.Signal(syscall.SIGSTOP)
+	}
+}
+
+func (c *Cluster) Resume(shard, replica int) {
+	if p := c.procs[fmt.Sprintf("s%dr%d", shard, replica)]; p != nil {
+		_ = p.Process.Signal(syscall.SIGCONT)
+	}
+}
+
+// Restart starts a killed replica again as a follower. State is in memory, so
+// it comes back empty and must catch up from the current leader's log.
+func (c *Cluster) Restart(shard, replica int) error {
+	id := fmt.Sprintf("s%dr%d", shard, replica)
+	var args []string
+	for _, a := range c.args[id] {
+		if a != "-leader" {
+			args = append(args, a)
+		}
+	}
+	if err := c.spawn(id, args); err != nil {
+		return err
+	}
+	return waitHealthy(c.Groups[shard][replica])
 }
 
 func (c *Cluster) Stop() {
