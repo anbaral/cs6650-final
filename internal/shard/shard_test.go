@@ -17,11 +17,15 @@ import (
 // swappable lets us create servers (and so know their URLs) before the nodes
 // that need those URLs as peers, and lets a test "partition" a node.
 type swappable struct {
-	h    atomic.Pointer[http.Handler]
-	down atomic.Bool
+	h     atomic.Pointer[http.Handler]
+	down  atomic.Bool
+	delay atomic.Int64 // ns added before handling, to model an overloaded node
 }
 
 func (s *swappable) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if d := s.delay.Load(); d > 0 {
+		time.Sleep(time.Duration(d))
+	}
 	if s.down.Load() {
 		http.Error(w, "partitioned", http.StatusServiceUnavailable)
 		return
@@ -36,6 +40,14 @@ type replica struct {
 }
 
 func newGroup(t *testing.T, n int) []*replica {
+	return newGroupOpts(t, n, time.Minute, 400*time.Millisecond)
+}
+
+func newGroupTTL(t *testing.T, n int, ttl time.Duration) []*replica {
+	return newGroupOpts(t, n, ttl, 400*time.Millisecond)
+}
+
+func newGroupOpts(t *testing.T, n int, ttl, checkQuorum time.Duration) []*replica {
 	t.Helper()
 	reps := make([]*replica, n)
 	for i := range reps {
@@ -52,7 +64,7 @@ func newGroup(t *testing.T, n int) []*replica {
 			}
 		}
 		r.node = New(Config{ID: fmt.Sprintf("r%d", i), Peers: peers, Leader: i == 0, Mode: "safe",
-			Seats: 20, CommitDelay: time.Millisecond, HoldTTL: time.Minute})
+			Seats: 20, CommitDelay: time.Millisecond, HoldTTL: ttl, CheckQuorum: checkQuorum})
 		h := r.node.Handler()
 		r.sw.h.Store(&h)
 	}
@@ -269,23 +281,26 @@ func TestPrefixMismatchAndStaleEpochRejected(t *testing.T) {
 	}
 }
 
-// A leader that cannot reach a majority must not ack, and must leave its log
-// consistent with its state (the unacked entry is dropped).
-func TestNoMajorityStepsDownCleanly(t *testing.T) {
-	g := newGroup(t, 3)
+// A leader that cannot reach a majority must not ack. Once it has heard from
+// no majority for CheckQuorum it stops taking writes, keeping the unconfirmed
+// entry (applied, still replicating). When the followers return, and nobody
+// has superseded it, it resumes leading and the entry commits.
+func TestLostQuorumStepsDownThenResumes(t *testing.T) {
+	g := newGroup(t, 3) // CheckQuorum 400ms
 	if _, ok := book(t, g[0].url, "p0"); !ok {
 		t.Fatal("first booking failed")
 	}
 	waitConverged(t, g)
-	before := g[0].node.lastIndex()
 	g[1].sw.down.Store(true)
 	g[2].sw.down.Store(true)
-	code, r := post(t, g[0].url+"/hold", holdReq{Flight: "F1", Passenger: "p1", IdemKey: "p1"})
+	time.Sleep(500 * time.Millisecond) // let the last contact age past CheckQuorum
+	before := g[0].node.lastIndex()
+	code, r := post(t, g[0].url+"/hold", holdReq{Flight: "F1", Passenger: "p1", IdemKey: "p1|h"})
 	if code == 200 && r.OK {
 		t.Fatal("hold acknowledged without a majority")
 	}
-	if li := g[0].node.lastIndex(); li != before {
-		t.Fatalf("unacked entry left in log: last_index %d -> %d", before, li)
+	if li := g[0].node.lastIndex(); li != before+1 {
+		t.Fatalf("unconfirmed entry should stay in the log: last_index %d -> %d", before, li)
 	}
 	g[0].node.mu.Lock()
 	role := g[0].node.role
@@ -293,12 +308,242 @@ func TestNoMajorityStepsDownCleanly(t *testing.T) {
 	if role != "stepped_down" {
 		t.Fatalf("role=%s want stepped_down", role)
 	}
-	// Followers come back, a new leader is chosen, everyone converges.
+	if code, _ := post(t, g[0].url+"/hold", holdReq{Flight: "F1", Passenger: "p9", IdemKey: "p9"}); code == 200 {
+		t.Fatal("stepped-down leader accepted a new write")
+	}
 	g[1].sw.down.Store(false)
 	g[2].sw.down.Store(false)
-	promote(t, g[1], 2, g[0], g[2])
-	if _, ok := book(t, g[1].url, "p2"); !ok {
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		g[0].node.mu.Lock()
+		g[0].node.maybeResume()
+		role = g[0].node.role
+		g[0].node.mu.Unlock()
+		if role == "leader" || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if role != "leader" {
+		t.Fatalf("did not resume after followers returned: role=%s", role)
+	}
+	// the client's retry now gets its (committed) hold
+	code, r = post(t, g[0].url+"/hold", holdReq{Flight: "F1", Passenger: "p1", IdemKey: "p1|h"})
+	if code != 200 || !r.OK {
+		t.Fatalf("retry after resume: %d %+v", code, r)
+	}
+	if _, ok := book(t, g[0].url, "p2"); !ok {
+		t.Fatal("booking after resume failed")
+	}
+	waitConverged(t, g)
+}
+
+// The coordinator fences a majority before promoting. From that moment the
+// old leader, even though it is alive and believes it leads, cannot commit.
+func TestFenceBlocksOldLeaderBeforePromotion(t *testing.T) {
+	g := newGroup(t, 3)
+	if _, ok := book(t, g[0].url, "p0"); !ok {
+		t.Fatal("booking failed")
+	}
+	for _, r := range g[1:] {
+		b, _ := json.Marshal(promoteReq{Epoch: 2})
+		resp, err := http.Post(r.url+"/fence", "application/json", bytes.NewReader(b))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var st struct {
+			OK    bool  `json:"ok"`
+			Epoch int64 `json:"epoch"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&st)
+		resp.Body.Close()
+		if !st.OK || st.Epoch != 2 {
+			t.Fatalf("fence %s: %+v", r.node.cfg.ID, st)
+		}
+	}
+	code, r := post(t, g[0].url+"/hold", holdReq{Flight: "F1", Passenger: "late", IdemKey: "late"})
+	if code == 200 && r.OK {
+		t.Fatal("old leader committed after a majority was fenced")
+	}
+	promote(t, g[1], 2, g[0], g[2]) // same epoch as the fence: allowed
+	if _, ok := book(t, g[1].url, "p1"); !ok {
 		t.Fatal("booking on new leader failed")
 	}
 	waitConverged(t, g)
+	for _, s := range seats(g[0].node) {
+		if s.Passenger == "late" {
+			t.Fatal("write from the fenced leader survived")
+		}
+	}
+}
+
+// Overload, not failure: followers answer, but slower than the commit timeout.
+// The leader must keep leading, must not report the write as done, and must
+// answer the client's retry once the write has really committed.
+func TestSlowFollowersKeepLeaderAndRetryWaitsForCommit(t *testing.T) {
+	g := newGroupOpts(t, 3, time.Minute, 3*time.Second)
+	if _, ok := book(t, g[0].url, "p0"); !ok {
+		t.Fatal("first booking failed")
+	}
+	g[1].sw.delay.Store(int64(900 * time.Millisecond))
+	g[2].sw.delay.Store(int64(900 * time.Millisecond))
+	code, r := post(t, g[0].url+"/hold", holdReq{Flight: "F1", Passenger: "p1", IdemKey: "p1|h"})
+	if code != http.StatusServiceUnavailable || r.Status != "commit_pending" {
+		t.Fatalf("slow commit: got %d %+v, want 503 commit_pending", code, r)
+	}
+	g[0].node.mu.Lock()
+	role := g[0].node.role
+	g[0].node.mu.Unlock()
+	if role != "leader" {
+		t.Fatalf("leader abdicated over slow acks: role=%s", role)
+	}
+	g[1].sw.delay.Store(0)
+	g[2].sw.delay.Store(0)
+	code, r = post(t, g[0].url+"/hold", holdReq{Flight: "F1", Passenger: "p1", IdemKey: "p1|h"})
+	if code != 200 || !r.OK {
+		t.Fatalf("retry after commit: %d %+v", code, r)
+	}
+	if !g[0].node.committed(g[0].node.lastIndex()) {
+		t.Fatal("retry answered before the entry committed")
+	}
+	waitConverged(t, g)
+	n := 0
+	for _, s := range seats(g[2].node) {
+		if s.Passenger == "p1" {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("p1 holds %d seats, want exactly 1", n)
+	}
+}
+
+// A promoted leader's inherited entries are not "committed" until an entry
+// of its own epoch (the no-op) commits; then replays of them are allowed.
+func TestPromotionNoopCommitsInheritedEntries(t *testing.T) {
+	g := newGroup(t, 3)
+	if _, ok := book(t, g[0].url, "p0"); !ok {
+		t.Fatal("booking failed")
+	}
+	waitConverged(t, g)
+	g[0].sw.down.Store(true)
+	promote(t, g[1], 2, g[2], g[0])
+	deadline := time.Now().Add(2 * time.Second)
+	for !g[1].node.committed(g[1].node.lastIndex()) && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !g[1].node.committed(g[1].node.lastIndex()) {
+		t.Fatal("new leader never committed its no-op")
+	}
+	// the original client retries its confirm against the new leader
+	code, r := post(t, g[1].url+"/confirm", confirmReq{Flight: "F1", IdemKey: "p0|c"})
+	if code != 200 || !r.OK || r.Status != "confirmed" {
+		t.Fatalf("replay on new leader: %d %+v", code, r)
+	}
+}
+
+// Hundreds of holds expiring together must be released in a few batched
+// writes, on every replica.
+func TestReaperBatchesExpiry(t *testing.T) {
+	g := newGroupTTL(t, 3, 300*time.Millisecond)
+	const holds = 300 // 15 flights x 20 seats
+	for i := 0; i < holds; i++ {
+		code, r := post(t, g[0].url+"/hold", holdReq{Flight: fmt.Sprintf("F%d", i/20), Passenger: fmt.Sprintf("p%d", i), IdemKey: fmt.Sprintf("k%d", i)})
+		if code != 200 || !r.OK {
+			t.Fatalf("hold %d: %d %+v", i, code, r)
+		}
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && g[0].node.reg.Counter("shard_holds_expired_total", "").Value() < holds {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if v := g[0].node.reg.Counter("shard_holds_expired_total", "").Value(); v != holds {
+		t.Fatalf("expired=%d want %d", v, holds)
+	}
+	if w := g[0].node.reg.Counter("shard_reaper_writes_total", "").Value(); w > (holds+reapBatch-1)/reapBatch+1 {
+		t.Fatalf("reaper used %d writes for %d holds; want batching", w, holds)
+	}
+	waitConverged(t, g)
+	for _, r := range g {
+		if n := len(seats(r.node)); n != 0 {
+			t.Fatalf("%s still has %d non-free seats", r.node.cfg.ID, n)
+		}
+	}
+}
+
+// A client that gives up can release its hold by the hold's idempotency key
+// (it may never have seen the hold ID). Releasing a sold seat is a no-op.
+func TestReleaseByIdempotencyKey(t *testing.T) {
+	g := newGroup(t, 3)
+	code, h := post(t, g[0].url+"/hold", holdReq{Flight: "F1", Passenger: "a", IdemKey: "a|F1|hold"})
+	if code != 200 || !h.OK {
+		t.Fatalf("hold: %d %+v", code, h)
+	}
+	if _, r := post(t, g[0].url+"/release", releaseReq{Flight: "F1", HoldKey: "a|F1|hold"}); r.Status != "released" {
+		t.Fatalf("release: %+v", r)
+	}
+	if _, r := post(t, g[0].url+"/release", releaseReq{Flight: "F1", HoldKey: "a|F1|hold"}); r.Status != "not_held" {
+		t.Fatalf("second release: %+v", r)
+	}
+	b, ok := book(t, g[0].url, "b")
+	if !ok {
+		t.Fatal("booking b failed")
+	}
+	if _, r := post(t, g[0].url+"/release", releaseReq{Flight: "F1", HoldID: b.HoldID}); r.Status != "not_held" {
+		t.Fatalf("release of a sold seat: %+v", r)
+	}
+	waitConverged(t, g)
+	got := seats(g[2].node)
+	if len(got) != 1 || got[0].Status != "sold" || got[0].Passenger != "b" {
+		t.Fatalf("follower state %+v, want only b's sold seat", got)
+	}
+}
+
+// A request whose caller's deadline passes while it waits for the shard lock
+// is skipped: no seat is taken and nothing is written.
+func TestDeadlineDroppedWhileQueued(t *testing.T) {
+	g := newGroup(t, 3)
+	n := g[0].node
+	before := n.lastIndex()
+	n.mu.Lock()
+	type res struct {
+		code int
+		r    Result
+	}
+	ch := make(chan res, 1)
+	go func() {
+		b, _ := json.Marshal(holdReq{Flight: "F1", Passenger: "late", IdemKey: "late"})
+		req, _ := http.NewRequest("POST", g[0].url+"/hold", bytes.NewReader(b))
+		req.Header.Set(TimeoutHeader, "20")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			ch <- res{}
+			return
+		}
+		defer resp.Body.Close()
+		var r Result
+		_ = json.NewDecoder(resp.Body).Decode(&r)
+		ch <- res{resp.StatusCode, r}
+	}()
+	time.Sleep(100 * time.Millisecond)
+	n.mu.Unlock()
+	out := <-ch
+	if out.code != http.StatusGatewayTimeout || out.r.Status != "deadline_exceeded" {
+		t.Fatalf("got %d %+v, want 504 deadline_exceeded", out.code, out.r)
+	}
+	if li := n.lastIndex(); li != before {
+		t.Fatalf("log grew %d -> %d for a dropped request", before, li)
+	}
+	if v := n.reg.Counter("shard_deadline_dropped_total", "").Value(); v != 1 {
+		t.Fatalf("deadline_dropped=%d want 1", v)
+	}
+	// with time to spare the same request succeeds
+	b, _ := json.Marshal(holdReq{Flight: "F1", Passenger: "ok", IdemKey: "ok"})
+	req, _ := http.NewRequest("POST", g[0].url+"/hold", bytes.NewReader(b))
+	req.Header.Set(TimeoutHeader, "2000")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("timely request failed: %v %v", err, resp)
+	}
+	resp.Body.Close()
 }

@@ -32,7 +32,11 @@ type Env struct {
 
 func (e Env) save(name string, v any) {
 	_ = os.MkdirAll(e.Results, 0o755)
-	b, _ := json.MarshalIndent(v, "", "  ")
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		log.Printf("ERROR: could not encode %s results: %v", name, err)
+		return
+	}
 	p := filepath.Join(e.Results, name+".json")
 	_ = os.WriteFile(p, b, 0o644)
 	log.Printf("wrote %s", p)
@@ -63,9 +67,18 @@ func mean(xs []float64) float64 {
 }
 
 // scrape reads one un-labelled or exactly-labelled sample from a /metrics page.
+// It retries a busy process a few times and returns NaN if it never answers.
 func scrape(url, name string) float64 {
-	resp, err := http.Get(url + "/metrics")
+	var resp *http.Response
+	var err error
+	for a := 0; a < 5; a++ {
+		if resp, err = scrapeClient.Get(url + "/metrics"); err == nil {
+			break
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
 	if err != nil {
+		log.Printf("scrape %s: %v", url, err)
 		return math.NaN()
 	}
 	defer resp.Body.Close()
@@ -105,6 +118,22 @@ func dump(url string) []shard.SeatRecord {
 }
 
 const commitDelay = 5 * time.Millisecond
+
+var scrapeClient = &http.Client{Timeout: 2 * time.Second}
+
+func nan0(v float64) float64 {
+	if math.IsNaN(v) {
+		return 0
+	}
+	return v
+}
+
+// sumOK adds a scraped value, treating an unreachable process as 0.
+func sumOK(t *float64, v float64) {
+	if !math.IsNaN(v) {
+		*t += v
+	}
+}
 
 func baseOpts(shards int) ClusterOpts {
 	return ClusterOpts{Shards: shards, Replicas: 3, Mode: "safe", Seats: 180, CommitDelay: commitDelay,
@@ -222,6 +251,14 @@ type SurgeRun struct {
 	Timeouts  int64        `json:"client_timeouts"`
 	Expired   float64      `json:"holds_expired"`
 	ExpiryAt  []float64    `json:"expiry_samples"`
+
+	EarlyReleased   float64 `json:"holds_released_early"`
+	ReleasesSent    int64   `json:"client_releases_sent"`
+	ReaperWrites    float64 `json:"reaper_writes"`
+	DeadlineDropped float64 `json:"deadline_dropped"` // gateway + shard
+	LateCommits     float64 `json:"late_commits"`
+	Stepdowns       float64 `json:"leader_stepdowns"`
+	Resumes         float64 `json:"leader_resumes"`
 }
 
 func readCapacity(results string, shards int, fallback float64) float64 {
@@ -314,7 +351,7 @@ func (e Env) Surge() {
 				}
 				t := 0.0
 				for _, g := range cl.Groups {
-					t += scrape(g[0], "shard_holds_expired_total")
+					sumOK(&t, scrape(g[0], "shard_holds_expired_total"))
 				}
 				expMu.Lock()
 				expSamples = append(expSamples, t)
@@ -324,9 +361,21 @@ func (e Env) Surge() {
 		evs := openLoop(c, flights, profile, func(int) int { return 2 })
 		close(stopSampling)
 		r := SurgeRun{Admission: adm, Capacity: capBps, Profile: profile, Events: evs,
-			Wasted:   scrape(cl.GatewayURL, "gateway_wasted_work_total"),
-			Rejected: scrape(cl.GatewayURL, `gateway_requests_total{route="hold",code="429"}`) + scrape(cl.GatewayURL, `gateway_requests_total{route="confirm",code="429"}`),
+			Wasted:   nan0(scrape(cl.GatewayURL, "gateway_wasted_work_total")),
+			Rejected: nan0(scrape(cl.GatewayURL, `gateway_requests_total{route="hold",code="429"}`)) + nan0(scrape(cl.GatewayURL, `gateway_requests_total{route="confirm",code="429"}`)),
 			Requests: c.Stats.Requests.Load(), Retries: c.Stats.Retries.Load(), Timeouts: c.Stats.Timeouts.Load()}
+		r.ReleasesSent = c.Stats.Releases.Load()
+		sumOK(&r.DeadlineDropped, scrape(cl.GatewayURL, "gateway_deadline_dropped_total"))
+		for _, g := range cl.Groups {
+			sumOK(&r.EarlyReleased, scrape(g[0], "shard_holds_released_total"))
+			sumOK(&r.ReaperWrites, scrape(g[0], "shard_reaper_writes_total"))
+			sumOK(&r.DeadlineDropped, scrape(g[0], "shard_deadline_dropped_total"))
+			sumOK(&r.LateCommits, scrape(g[0], "shard_late_commits_total"))
+			for _, u := range g {
+				sumOK(&r.Stepdowns, scrape(u, "shard_stepdowns_total"))
+				sumOK(&r.Resumes, scrape(u, "shard_resumes_total"))
+			}
+		}
 		expMu.Lock()
 		r.ExpiryAt = expSamples
 		if len(expSamples) > 0 {
@@ -340,7 +389,8 @@ func (e Env) Surge() {
 				booked++
 			}
 		}
-		log.Printf("surge admission=%v expired=%.0f arrivals=%d booked=%d wasted=%.0f rejected=%.0f timeouts=%d retries=%d", adm, r.Expired, len(evs), booked, r.Wasted, r.Rejected, r.Timeouts, r.Retries)
+		log.Printf("surge admission=%v stepdowns=%.0f resumes=%.0f expired=%.0f early_released=%.0f reaper_writes=%.0f arrivals=%d booked=%d wasted=%.0f late_commits=%.0f deadline_dropped=%.0f rejected=%.0f timeouts=%d retries=%d",
+			adm, r.Stepdowns, r.Resumes, r.Expired, r.EarlyReleased, r.ReaperWrites, len(evs), booked, r.Wasted, r.LateCommits, r.DeadlineDropped, r.Rejected, r.Timeouts, r.Retries)
 		runs = append(runs, r)
 	}
 	e.save("surge", runs)
