@@ -89,8 +89,10 @@ type entryWait struct {
 
 type peer struct {
 	url     string
+	epoch   int64 // the leader epoch this sender was started for; never changes
 	next    int64 // next log index to send
 	acked   int64 // highest index already signalled to waiters
+	match   int64 // highest index known to match on the follower (0 until it replies)
 	notify  chan struct{}
 	stopped chan struct{}
 }
@@ -202,9 +204,15 @@ func (n *Node) commit(op *Op) error {
 		case <-timeout:
 			n.logMu.Lock()
 			delete(n.waiters, op.Index)
+			// The entry was never acknowledged to anyone, and it was never applied
+			// here. Drop it from our own log so that "state == apply(log)" keeps
+			// holding; if a follower did store it, a new leader will send it back.
+			if int64(len(n.log)) == op.Index {
+				n.log = n.log[:op.Index-1]
+			}
 			n.logMu.Unlock()
 			// Could not reach a majority: we may be fenced or partitioned.
-			n.role = "stepped_down"
+			n.stepDown("stepped_down")
 			n.reg.Counter("shard_stepdowns_total", "leader step-downs").Inc()
 			return fmt.Errorf("no majority for index %d", op.Index)
 		}
@@ -218,27 +226,74 @@ func (n *Node) commit(op *Op) error {
 
 // ---------- replication (leader side) ----------
 
+// replicateReq follows Raft's AppendEntries: Entries start right after
+// PrevIndex, and the follower only accepts them if its own entry at PrevIndex
+// has epoch PrevEpoch (so both logs share the same prefix).
 type replicateReq struct {
-	Epoch   int64 `json:"epoch"`
-	Entries []Op  `json:"entries"`
+	Epoch     int64 `json:"epoch"`
+	PrevIndex int64 `json:"prev_index"`
+	PrevEpoch int64 `json:"prev_epoch"`
+	Entries   []Op  `json:"entries"`
 }
 
+// On success LastIndex is the highest index known to match the leader's log
+// (PrevIndex + len(Entries)), not the follower's raw log length: a follower may
+// still hold a longer, stale tail that must not count as an acknowledgement.
+// On failure it is a hint for where the leader should resume sending.
 type replicateResp struct {
 	OK        bool  `json:"ok"`
 	Epoch     int64 `json:"epoch"`
 	LastIndex int64 `json:"last_index"`
 }
 
-func (n *Node) startPeers(urls []string) {
+func (n *Node) stopPeers() {
 	for _, p := range n.peers {
 		close(p.stopped)
 	}
 	n.peers = nil
+}
+
+// stepDown stops replicating and gives up leadership. Caller holds n.mu.
+func (n *Node) stepDown(role string) {
+	n.stopPeers()
+	n.role = role
+}
+
+func (n *Node) startPeers(urls []string) {
+	n.stopPeers()
 	li := n.lastIndex()
+	ep := n.epoch
 	for _, u := range urls {
-		p := &peer{url: u, next: li + 1, acked: li, notify: make(chan struct{}, 1), stopped: make(chan struct{})}
+		p := &peer{url: u, epoch: ep, next: li + 1, acked: li, notify: make(chan struct{}, 1), stopped: make(chan struct{})}
 		n.peers = append(n.peers, p)
 		go n.sender(p)
+	}
+}
+
+// epochAt returns the epoch of log entry i (0 for i == 0). Caller holds logMu.
+func (n *Node) epochAt(i int64) int64 {
+	if i <= 0 || i > int64(len(n.log)) {
+		return 0
+	}
+	return n.log[i-1].Epoch
+}
+
+func (n *Node) lastEpoch() int64 {
+	n.logMu.RLock()
+	defer n.logMu.RUnlock()
+	return n.epochAt(int64(len(n.log)))
+}
+
+// rebuild recomputes the state machine from the log. Caller holds n.mu.
+func (n *Node) rebuild() {
+	n.flights = map[string]*flight{}
+	n.holds = map[string]holdRef{}
+	n.idem = map[string]*Result{}
+	n.logMu.RLock()
+	ops := append([]Op(nil), n.log...)
+	n.logMu.RUnlock()
+	for i := range ops {
+		n.apply(&ops[i])
 	}
 }
 
@@ -253,20 +308,37 @@ func (n *Node) sender(p *peer) {
 		case <-tick.C:
 		}
 		for {
-			n.logMu.RLock()
-			if p.next > int64(len(n.log)) {
-				n.logMu.RUnlock()
-				break
+			select {
+			case <-p.stopped:
+				return
+			default:
 			}
+			n.logMu.RLock()
+			if p.next < 1 {
+				p.next = 1
+			}
+			if p.next > int64(len(n.log))+1 {
+				p.next = int64(len(n.log)) + 1
+			}
+			prev := p.next - 1
+			prevEpoch := n.epochAt(prev)
 			end := int64(len(n.log))
 			if end-p.next > 256 {
-				end = p.next + 256
+				end = p.next + 255
 			}
 			batch := append([]Op(nil), n.log[p.next-1:end]...)
 			n.logMu.RUnlock()
+			// A follower that is fully caught up only needs a heartbeat when it
+			// might not know our prefix yet (just after promotion).
+			if len(batch) == 0 && p.match >= prev {
+				break
+			}
 
-			ep := n.epochA.Load()
-			body, _ := json.Marshal(replicateReq{Epoch: ep, Entries: batch})
+			// Always the epoch we were started for: if this node has since been
+			// demoted and learned a newer epoch, a sender that has not stopped yet
+			// must not stamp its stale log with that newer epoch.
+			ep := p.epoch
+			body, _ := json.Marshal(replicateReq{Epoch: ep, PrevIndex: prev, PrevEpoch: prevEpoch, Entries: batch})
 			resp, err := n.http.Post(p.url+"/replicate", "application/json", bytes.NewReader(body))
 			if err != nil {
 				time.Sleep(20 * time.Millisecond)
@@ -280,15 +352,21 @@ func (n *Node) sender(p *peer) {
 			var rr replicateResp
 			_ = json.NewDecoder(resp.Body).Decode(&rr)
 			resp.Body.Close()
+			if rr.Epoch > ep { // fenced by a newer leader
+				n.fenced.Store(true)
+				return
+			}
 			if !rr.OK {
-				if rr.Epoch > ep { // fenced by a newer leader
-					n.fenced.Store(true)
-					return
+				// prefix mismatch or gap: back up to the follower's hint
+				if rr.LastIndex+1 < p.next {
+					p.next = rr.LastIndex + 1
+				} else {
+					p.next--
 				}
-				p.next = rr.LastIndex + 1 // gap: resend from follower's tail
 				continue
 			}
 			p.next = rr.LastIndex + 1
+			p.match = rr.LastIndex
 			n.logMu.RLock()
 			for i := p.acked + 1; i <= rr.LastIndex; i++ {
 				if w := n.waiters[i]; w != nil {
@@ -475,34 +553,75 @@ func (n *Node) handleReplicate(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, replicateResp{OK: false, Epoch: n.epoch, LastIndex: n.lastIndex()})
 		return
 	}
-	if req.Epoch > n.epoch {
+	if req.Epoch > n.epoch || n.role != "follower" {
+		// A newer leader exists (or we are a stepped-down / fenced old leader
+		// hearing from the current one): become a plain follower and stop any
+		// replication goroutines left over from our own leadership.
+		if n.role != "follower" {
+			log.Printf("[%s] rejoining as follower: epoch %d -> %d", n.cfg.ID, n.epoch, req.Epoch)
+			n.reg.Counter("shard_rejoins_total", "times this replica rejoined as a follower").Inc()
+		}
 		n.epoch = req.Epoch
 		n.epochA.Store(req.Epoch)
-		if n.role == "leader" {
-			n.role = "follower"
-		}
+		n.stepDown("follower")
+		n.fenced.Store(false)
 	}
-	applied := false
+
+	n.logMu.Lock()
+	li := int64(len(n.log))
+	if req.PrevIndex > li {
+		n.logMu.Unlock()
+		writeJSON(w, 200, replicateResp{OK: false, Epoch: n.epoch, LastIndex: li})
+		return
+	}
+	if pe := n.epochAt(req.PrevIndex); pe != req.PrevEpoch {
+		// Our entry at PrevIndex came from a different leader. Skip back over
+		// the whole conflicting epoch so the leader converges quickly.
+		hint := req.PrevIndex - 1
+		for hint > 0 && n.epochAt(hint) == pe {
+			hint--
+		}
+		n.logMu.Unlock()
+		writeJSON(w, 200, replicateResp{OK: false, Epoch: n.epoch, LastIndex: hint})
+		return
+	}
+	truncated := int64(0)
+	var appended []Op
 	for i := range req.Entries {
 		e := req.Entries[i]
-		li := n.lastIndex()
-		if e.Index <= li {
-			continue // already have it (logs share a prefix)
+		if e.Index > int64(len(n.log))+1 {
+			break // not contiguous; leader will resend from our matched point
 		}
-		if e.Index != li+1 {
-			writeJSON(w, 200, replicateResp{OK: false, Epoch: n.epoch, LastIndex: li})
-			return
+		if e.Index <= int64(len(n.log)) {
+			if n.log[e.Index-1].Epoch == e.Epoch {
+				continue // already have it (same index and epoch => same entry)
+			}
+			// Divergent tail from a deposed leader: it was never committed, so
+			// throw it away and take the current leader's entries instead.
+			truncated += int64(len(n.log)) - e.Index + 1
+			n.log = n.log[:e.Index-1]
 		}
-		if !applied {
-			time.Sleep(n.cfg.CommitDelay) // follower durable write (one per batch)
-			applied = true
-		}
-		n.logMu.Lock()
 		n.log = append(n.log, e)
-		n.logMu.Unlock()
-		n.apply(&e)
+		appended = append(appended, e)
 	}
-	writeJSON(w, 200, replicateResp{OK: true, Epoch: n.epoch, LastIndex: n.lastIndex()})
+	n.logMu.Unlock()
+	if len(appended) > 0 || truncated > 0 {
+		time.Sleep(n.cfg.CommitDelay) // follower durable write (one per batch)
+	}
+	if truncated > 0 {
+		log.Printf("[%s] truncated %d divergent log entries", n.cfg.ID, truncated)
+		n.reg.Counter("shard_truncated_entries_total", "divergent log entries discarded on rejoin").Add(truncated)
+		n.rebuild()
+	} else {
+		for i := range appended {
+			n.apply(&appended[i])
+		}
+	}
+	matched := req.PrevIndex
+	if k := len(req.Entries); k > 0 && req.Entries[k-1].Index <= n.lastIndex() {
+		matched = req.Entries[k-1].Index
+	}
+	writeJSON(w, 200, replicateResp{OK: true, Epoch: n.epoch, LastIndex: matched})
 }
 
 type promoteReq struct {
@@ -534,7 +653,11 @@ func (n *Node) handlePromote(w http.ResponseWriter, r *http.Request) {
 
 func (n *Node) handleStatus(w http.ResponseWriter, _ *http.Request) {
 	n.mu.Lock()
-	st := map[string]any{"id": n.cfg.ID, "role": n.role, "epoch": n.epoch, "last_index": n.lastIndex()}
+	role := n.role
+	if role == "leader" && n.fenced.Load() {
+		role = "fenced"
+	}
+	st := map[string]any{"id": n.cfg.ID, "role": role, "epoch": n.epoch, "last_index": n.lastIndex(), "last_epoch": n.lastEpoch()}
 	n.mu.Unlock()
 	writeJSON(w, 200, st)
 }
@@ -572,7 +695,7 @@ func (n *Node) reaper() {
 	t := time.NewTicker(200 * time.Millisecond)
 	for range t.C {
 		n.mu.Lock()
-		if n.cfg.Mode == "safe" && n.role != "leader" {
+		if n.cfg.Mode == "safe" && (n.role != "leader" || n.fenced.Load()) {
 			n.mu.Unlock()
 			continue
 		}
@@ -595,10 +718,13 @@ func (n *Node) reaper() {
 	}
 }
 
-func (n *Node) Run() error {
+// Handler starts the node's background work and returns its HTTP API.
+func (n *Node) Handler() http.Handler {
+	n.mu.Lock()
 	if n.role == "leader" && n.cfg.Mode == "safe" {
 		n.startPeers(n.cfg.Peers)
 	}
+	n.mu.Unlock()
 	go n.reaper()
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /hold", n.handleHold)
@@ -610,6 +736,11 @@ func (n *Node) Run() error {
 	mux.HandleFunc("GET /dump", n.handleDump)
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(200) })
 	mux.HandleFunc("GET /metrics", n.reg.Handler())
+	return mux
+}
+
+func (n *Node) Run() error {
+	h := n.Handler()
 	log.Printf("[%s] shard=%d mode=%s leader=%v listening on %s", n.cfg.ID, n.cfg.ShardID, n.cfg.Mode, n.cfg.Leader, n.cfg.Addr)
-	return http.ListenAndServe(n.cfg.Addr, mux)
+	return http.ListenAndServe(n.cfg.Addr, h)
 }

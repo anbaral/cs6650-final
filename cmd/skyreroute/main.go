@@ -81,9 +81,9 @@ func main() {
 		self, _ = filepath.Abs(self)
 		env := bench.Env{Bin: self, Results: *results, Quick: *quick}
 		run := map[string]func(){"scaling": env.Scaling, "surge": env.Surge, "contention": env.Contention,
-			"failover": env.Failover, "fairness": env.Fairness}
+			"failover": env.Failover, "rejoin": env.Rejoin, "fairness": env.Fairness}
 		if exp == "all" {
-			for _, k := range []string{"scaling", "surge", "contention", "failover", "fairness"} {
+			for _, k := range []string{"scaling", "surge", "contention", "failover", "rejoin", "fairness"} {
 				run[k]()
 			}
 			return
