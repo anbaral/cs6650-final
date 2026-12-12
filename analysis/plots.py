@@ -1,12 +1,15 @@
-"""Turn results/*.json into figures/*.png and results/summary.json."""
-import json, math, os, statistics as st, sys
+"""Turn results/*.json into figures/*.png and results/summary.json.
+
+Usage: plots.py [results_dir] [figures_dir]   (e.g. results/aws figures/aws)
+"""
+import gzip, json, math, os, statistics as st, sys
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RES = os.path.join(ROOT, sys.argv[1] if len(sys.argv) > 1 else "results")
-FIG = os.path.join(ROOT, "figures")
+FIG = os.path.join(ROOT, sys.argv[2] if len(sys.argv) > 2 else "figures")
 os.makedirs(FIG, exist_ok=True)
 
 BLUE, ORANGE, AQUA = "#2a78d6", "#eb6834", "#1baf7a"
@@ -20,7 +23,11 @@ plt.rcParams.update({
 })
 
 def load(name):
-    with open(os.path.join(RES, name + ".json")) as f:
+    path = os.path.join(RES, name + ".json")
+    if not os.path.exists(path) and os.path.exists(path + ".gz"):
+        with gzip.open(path + ".gz", "rt") as f:
+            return json.load(f)
+    with open(path) as f:
         return json.load(f)
 
 def pct(xs, p):

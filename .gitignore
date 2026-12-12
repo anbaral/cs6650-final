@@ -5,3 +5,4 @@ __pycache__/
 *.pyc
 bench-run.log
 results/logs/
+.aws-bench/

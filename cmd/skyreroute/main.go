@@ -2,7 +2,8 @@
 //
 //	skyreroute shard   -id s0r0 -shard 0 -addr :7200 -peers http://...,http://... -leader
 //	skyreroute gateway -addr :7100 -groups "u1,u2,u3;u4,u5,u6" -admission -failover
-//	skyreroute bench   scaling|surge|contention|failover|fairness|all [-quick]
+//	skyreroute bench   scaling|surge|contention|failover|rejoin|fairness|all [-quick] [-shard-hosts ip,ip,... -gateway-host ip]
+//	skyreroute agent   -addr 0.0.0.0:7000   (process control for multi-machine runs)
 package main
 
 import (
@@ -68,15 +69,26 @@ func main() {
 		gw := gateway.New(gateway.Config{Addr: *addr, Groups: gs, Mode: *mode, Admission: *adm, MaxInflight: *mi,
 			MaxQueue: *mq, MaxWait: *mw, Failover: *fo, HeartbeatMs: *hb, MissLimit: *ml})
 		log.Fatal(gw.Run())
+	case "agent":
+		fs := flag.NewFlagSet("agent", flag.ExitOnError)
+		addr := fs.String("addr", "0.0.0.0:7000", "listen address")
+		fs.Parse(os.Args[2:])
+		self, _ := os.Executable()
+		log.Fatal(bench.RunAgent(*addr, self))
 	case "bench":
 		fs := flag.NewFlagSet("bench", flag.ExitOnError)
 		quick := fs.Bool("quick", false, "short runs for smoke testing")
 		results := fs.String("results", "results", "output directory")
+		shardHosts := fs.String("shard-hosts", "", "run replicas on these agent hosts (comma-separated; a multiple of 3, host i in zone i%3)")
+		gwHost := fs.String("gateway-host", "", "agent host for the gateway (with -shard-hosts)")
 		if len(os.Args) < 3 {
 			log.Fatal("bench needs an experiment name")
 		}
 		exp := os.Args[2]
 		fs.Parse(os.Args[3:])
+		if *shardHosts != "" {
+			bench.Hosts = &bench.HostPlan{ShardHosts: split(*shardHosts, ","), GatewayHost: *gwHost}
+		}
 		self, _ := os.Executable()
 		self, _ = filepath.Abs(self)
 		env := bench.Env{Bin: self, Results: *results, Quick: *quick}

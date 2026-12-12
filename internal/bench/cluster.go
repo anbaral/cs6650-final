@@ -2,6 +2,7 @@ package bench
 
 import (
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"os/exec"
@@ -32,6 +33,7 @@ type Cluster struct {
 	Groups     [][]string
 	procs      map[string]*exec.Cmd
 	args       map[string][]string
+	where      map[string]string // id -> agent host ("" = local process)
 	GatewayURL string
 }
 
@@ -39,11 +41,34 @@ func shardPort(s, r int) int { return 7200 + s*10 + r }
 
 func StartCluster(bin, logDir string, o ClusterOpts) (*Cluster, error) {
 	_ = os.MkdirAll(logDir, 0o755)
-	c := &Cluster{Opts: o, Bin: bin, LogDir: logDir, procs: map[string]*exec.Cmd{}, args: map[string][]string{}, GatewayURL: "http://127.0.0.1:7100"}
+	c := &Cluster{Opts: o, Bin: bin, LogDir: logDir, procs: map[string]*exec.Cmd{}, args: map[string][]string{},
+		where: map[string]string{}, GatewayURL: "http://127.0.0.1:7100"}
+	// hostOf: where a process runs ("" = this machine); bind: its listen address.
+	hostOf := func(s, r int) string {
+		if Hosts == nil {
+			return ""
+		}
+		return Hosts.shardHost(s, r)
+	}
+	bind := func(host string, port int) string {
+		if host == "" {
+			return fmt.Sprintf("127.0.0.1:%d", port)
+		}
+		return fmt.Sprintf("0.0.0.0:%d", port)
+	}
+	gwHost := ""
+	if Hosts != nil {
+		gwHost = Hosts.GatewayHost
+		c.GatewayURL = fmt.Sprintf("http://%s:7100", gwHost)
+	}
 	for s := 0; s < o.Shards; s++ {
 		var urls []string
 		for r := 0; r < o.Replicas; r++ {
-			urls = append(urls, fmt.Sprintf("http://127.0.0.1:%d", shardPort(s, r)))
+			h := hostOf(s, r)
+			if h == "" {
+				h = "127.0.0.1"
+			}
+			urls = append(urls, fmt.Sprintf("http://%s:%d", h, shardPort(s, r)))
 		}
 		c.Groups = append(c.Groups, urls)
 	}
@@ -57,13 +82,15 @@ func StartCluster(bin, logDir string, o ClusterOpts) (*Cluster, error) {
 			}
 			id := fmt.Sprintf("s%dr%d", s, r)
 			args := []string{"shard", "-id", id, "-shard", fmt.Sprint(s),
-				"-addr", fmt.Sprintf("127.0.0.1:%d", shardPort(s, r)),
+				"-addr", bind(hostOf(s, r), shardPort(s, r)),
 				"-peers", strings.Join(peers, ","), "-mode", o.Mode,
 				"-seats", fmt.Sprint(o.Seats), "-commit", o.CommitDelay.String(), "-ttl", o.HoldTTL.String()}
 			if r == 0 {
 				args = append(args, "-leader")
 			}
+			c.where[id] = hostOf(s, r)
 			if err := c.spawn(id, args); err != nil {
+				c.Stop()
 				return nil, err
 			}
 		}
@@ -80,10 +107,12 @@ func StartCluster(bin, logDir string, o ClusterOpts) (*Cluster, error) {
 	for _, g := range c.Groups {
 		gs = append(gs, strings.Join(g, ","))
 	}
-	gargs := []string{"gateway", "-addr", "127.0.0.1:7100", "-groups", strings.Join(gs, ";"), "-mode", o.Mode,
+	gargs := []string{"gateway", "-addr", bind(gwHost, 7100), "-groups", strings.Join(gs, ";"), "-mode", o.Mode,
 		fmt.Sprintf("-admission=%v", o.Admission), "-max-inflight", fmt.Sprint(o.MaxInflight),
 		"-max-queue", fmt.Sprint(o.MaxQueue), "-max-wait", o.MaxWait.String(), fmt.Sprintf("-failover=%v", o.Failover)}
+	c.where["gateway"] = gwHost
 	if err := c.spawn("gateway", gargs); err != nil {
+		c.Stop()
 		return nil, err
 	}
 	if err := waitHealthy(c.GatewayURL); err != nil {
@@ -95,6 +124,9 @@ func StartCluster(bin, logDir string, o ClusterOpts) (*Cluster, error) {
 
 func (c *Cluster) spawn(id string, args []string) error {
 	c.args[id] = args
+	if h := c.where[id]; h != "" {
+		return agentCall(h, "/spawn", spawnReq{ID: id, Args: args, LogDir: c.LogDir})
+	}
 	f, err := os.OpenFile(filepath.Join(c.LogDir, id+".log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
 		return err
@@ -109,7 +141,7 @@ func (c *Cluster) spawn(id string, args []string) error {
 }
 
 func waitHealthy(u string) error {
-	for i := 0; i < 100; i++ {
+	for i := 0; i < 200; i++ {
 		resp, err := http.Get(u + "/health")
 		if err == nil {
 			resp.Body.Close()
@@ -125,6 +157,9 @@ func waitHealthy(u string) error {
 // Kill sends SIGKILL to one replica (crash-stop failure).
 func (c *Cluster) Kill(shard, replica int) {
 	id := fmt.Sprintf("s%dr%d", shard, replica)
+	if c.remoteSignal(id, "KILL") {
+		return
+	}
 	if p := c.procs[id]; p != nil {
 		_ = p.Process.Signal(syscall.SIGKILL)
 		_, _ = p.Process.Wait()
@@ -136,12 +171,18 @@ func (c *Cluster) Kill(shard, replica int) {
 // long GC pause or a network partition. Resume (SIGCONT) brings it back with
 // all its in-memory state, still believing whatever role it had.
 func (c *Cluster) Pause(shard, replica int) {
+	if c.remoteSignal(fmt.Sprintf("s%dr%d", shard, replica), "STOP") {
+		return
+	}
 	if p := c.procs[fmt.Sprintf("s%dr%d", shard, replica)]; p != nil {
 		_ = p.Process.Signal(syscall.SIGSTOP)
 	}
 }
 
 func (c *Cluster) Resume(shard, replica int) {
+	if c.remoteSignal(fmt.Sprintf("s%dr%d", shard, replica), "CONT") {
+		return
+	}
 	if p := c.procs[fmt.Sprintf("s%dr%d", shard, replica)]; p != nil {
 		_ = p.Process.Signal(syscall.SIGCONT)
 	}
@@ -163,7 +204,24 @@ func (c *Cluster) Restart(shard, replica int) error {
 	return waitHealthy(c.Groups[shard][replica])
 }
 
+// remoteSignal sends sig through the agent if id runs on another machine.
+func (c *Cluster) remoteSignal(id, sig string) bool {
+	h := c.where[id]
+	if h == "" {
+		return false
+	}
+	if err := agentCall(h, "/signal", signalReq{ID: id, Sig: sig}); err != nil {
+		log.Printf("signal %s %s: %v", sig, id, err)
+	}
+	return true
+}
+
 func (c *Cluster) Stop() {
+	for id, h := range c.where {
+		if h != "" {
+			c.remoteSignal(id, "KILL")
+		}
+	}
 	for id, p := range c.procs {
 		_ = p.Process.Signal(syscall.SIGKILL)
 		_, _ = p.Process.Wait()

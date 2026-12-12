@@ -52,3 +52,9 @@ Note on wasted work: the HW9 baseline counted every request the core finished af
 Note: in the no-admission runs on this laptop the load generator itself ran out of ephemeral ports ("can't assign requested address"). It generated about 17k arrivals instead of 22k, so compare the shape (recovery and relapse), not the absolute counts.
 
 Regression runs after the changes (`results/after-fixes/`): contention (safe) 0 seats sold twice in 5 of 5 trials, with every abandoned hold resold; failover promotes in 253–256 ms with 0 lost; rejoin shows 0 of about 17k stale-leader writes acknowledged and a refused promotion when two replicas are down. Tests: `go test -race ./internal/shard` (10 tests).
+
+## Running on AWS
+
+`deploy/aws-bench.sh up | run | status | fetch | down` runs the same experiments on EC2 with whatever AWS credentials are in the environment: 6 shard hosts (two per AZ across `us-west-2a/b/c`, so each shard's three replicas are in three different AZs), one gateway host and one load-generator host, all `c5.large`. The load generator runs `skyreroute bench ... -shard-hosts ... -gateway-host ...`, which starts, kills, pauses and restarts processes on the other machines through `skyreroute agent`. Every instance terminates itself after 3 hours as a cost cap.
+
+`results/aws/` holds the Dec 12 run (code at the merge of #3); `results/aws/rep2/` repeats scaling and surge. Figures: `.venv/bin/python analysis/plots.py results/aws figures/aws`. The full suite takes about 13 minutes; the whole session, including the repeat, ran 8 instances for about 22 minutes (roughly $0.30).
