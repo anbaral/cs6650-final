@@ -23,3 +23,32 @@ Single experiments: `bench scaling|surge|contention|failover|rejoin|fairness [-q
 | internal/bench | cluster launcher (kill / pause / resume / restart) + experiments E1–E5 and E4b `rejoin` (stale-leader fencing, restart catch-up, two-replica loss) with invariant audits |
 
 Local numbers use a simulated 5 ms durable-write delay per replica; absolute values are illustrative.
+
+## Hardening after HW9 (Dec 1)
+
+`results/after-fixes/` holds re-runs on the current code. The top-level `results/*.json` stay as the HW9 baseline the report cites. The two large raw files (`surge.json.gz`, `failover.json.gz`) are gzipped; read them with `gunzip -k`.
+
+| Change | Where | Why |
+|---|---|---|
+| Expired holds are released in batches (≤128 seats per log entry, ≤4 entries per 200 ms tick, lock released between them) | `shard.reaper` | E2's second collapse: thousands of orphaned holds expiring together took one replicated write each and starved new bookings |
+| Deadline propagation: the client sends `X-Request-Timeout-Ms`; the gateway and shard turn it into a local deadline and skip work for callers that have already left | `client`, `gateway.proxy`, `shard` | Less core work for nobody (E2 wasted work) |
+| A leader no longer abdicates over slow acks. A write that misses the 750 ms commit timeout is kept, applied and answered `503 commit_pending`; the client's retry (same idempotency key) is answered only once the entry has committed | `shard.commit`, `shard.replay` | Under overload, all 4 leaders stepped down permanently (old code too) and the shard never came back |
+| Check-quorum: stop taking writes after `CheckQuorum` (3 s) with no majority contact; resume automatically if the majority returns and no newer epoch exists | `shard.maybeResume` | Lets the coordinator fail over during a real partition without killing shards that are just slow |
+| Failover = fence a majority at the new epoch (`POST /fence`, like a Raft vote), then promote the most up-to-date fenced replica | `gateway.failover` | Closes a window where a slow, not dead, old leader could commit with one follower and have that acknowledged write overwritten by the new leader |
+| Idempotent replays require the original entry to be committed (current-epoch majority); a promoted leader commits a no-op first | `shard.committed` | A retry could be answered "done" for an entry stored on only one replica |
+| `POST /release` (by hold ID or the hold's idempotency key) and `client.ReleaseOnGiveUp`, **off by default** | `shard`, `client` | Measured: without admission control it made things worse (6,699 vs 8,871 booked), and with the waiting room it made no difference |
+
+E2 surge, baseline → after:
+
+| | No admission: baseline | No admission: after | Waiting room: baseline | Waiting room: after |
+|---|---|---|---|---|
+| Healthy again after the surge | 12 s, then **relapsed at 44 s**, never recovered | **12 s, stayed healthy** | 4 s | 4 s (one 1-second p99 blip at 36 s, all booked) |
+| Booked after the surge | 5,327 / 5,706 | 5,132 / 5,132 (see note) | 5,709 / 5,715 | 5,690 / 5,693 |
+| Core work wasted on clients who had left | 22,910 | 4,686 | 0 | 0 |
+| Client timeouts | 59,857 | 37,139 | 0 | 0 |
+
+Note on wasted work: the HW9 baseline counted every request the core finished after its client had left, whatever the status. The new gateway counts only successful (200) ones, plus those past the propagated deadline, so part of the drop from 22,910 to 4,686 comes from the narrower definition. Re-run the baseline with the new metric before quoting this number.
+
+Note: in the no-admission runs on this laptop the load generator itself ran out of ephemeral ports ("can't assign requested address"). It generated about 17k arrivals instead of 22k, so compare the shape (recovery and relapse), not the absolute counts.
+
+Regression runs after the changes (`results/after-fixes/`): contention (safe) 0 seats sold twice in 5 of 5 trials, with every abandoned hold resold; failover promotes in 253–256 ms with 0 lost; rejoin shows 0 of about 17k stale-leader writes acknowledged and a refused promotion when two replicas are down. Tests: `go test -race ./internal/shard` (10 tests).

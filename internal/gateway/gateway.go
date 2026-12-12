@@ -224,99 +224,98 @@ func (g *Gateway) monitor(gr *group) {
 	}
 }
 
-// failover promotes the most up-to-date reachable replica (highest last-entry
-// epoch, then longest log: Raft's election restriction) under a strictly
-// higher epoch. It refuses unless a majority of the group answers, because a
-// committed entry is only guaranteed to be on some majority; promoting from a
-// minority could silently drop it. The old leader is asked too: if it is alive
-// but merely stepped down, it can vote and even be re-promoted.
+// failover replaces a shard leader in two phases, mirroring a Raft election:
+//
+//  1. Fence: ask every replica (in parallel) to adopt a new, higher epoch. A
+//     fenced replica rejects appends from any older leader, so once a majority
+//     is fenced the old leader (even if it is only slow, not dead) can never
+//     commit again. Each fenced replica reports its log position.
+//  2. Promote the most up-to-date fenced replica (highest last-entry epoch,
+//     then longest log). Every committed entry is on some majority, and any two
+//     majorities overlap, so that replica has all of them.
+//
+// Without a fenced majority it refuses: the shard stays read-only rather than
+// risk losing an acknowledged booking.
 func (g *Gateway) failover(gr *group) {
 	gr.mu.Lock()
 	gr.down = true
 	old := gr.leader
+	newEpoch := gr.epoch + 1
 	gr.mu.Unlock()
 	g.event(gr.id, "leader_suspected", gr.replicas[old])
 	g.reg.Counter("gateway_failovers_total", "leader failovers").Inc()
 
-	type cand struct {
-		i     int
-		last  int64
-		lastE int64
-		ep    int64
-	}
-	var best *cand
-	alive := 0
-	maxEpoch := int64(0)
-	c := &http.Client{Timeout: 300 * time.Millisecond}
-	better := func(a, b *cand) bool {
-		if a.lastE != b.lastE {
-			return a.lastE > b.lastE
-		}
-		if a.last != b.last {
-			return a.last > b.last
-		}
-		return b.i == old && a.i != old // on a tie, prefer moving off the suspected node
-	}
-	type stResp struct {
+	type fenceResp struct {
 		i         int
 		ok        bool
-		Role      string `json:"role"`
+		OK        bool   `json:"ok"`
 		LastIndex int64  `json:"last_index"`
 		LastEpoch int64  `json:"last_epoch"`
 		Epoch     int64  `json:"epoch"`
+		Role      string `json:"role"`
 	}
-	// Ask every replica in parallel and decide as soon as a majority has
-	// answered: a candidate at least as up-to-date as any majority holds every
-	// committed entry, so a frozen replica cannot stall the failover.
+	c := &http.Client{Timeout: 300 * time.Millisecond}
 	need := len(gr.replicas)/2 + 1
-	ch := make(chan stResp, len(gr.replicas))
-	for i := range gr.replicas {
-		go func(i int, u string) {
-			r := stResp{i: i}
-			if resp, err := c.Get(u + "/status"); err == nil {
-				r.ok = json.NewDecoder(resp.Body).Decode(&r) == nil
-				resp.Body.Close()
+	var fenced []fenceResp
+	for attempt := 0; attempt < 3; attempt++ {
+		ch := make(chan fenceResp, len(gr.replicas))
+		body, _ := json.Marshal(map[string]any{"epoch": newEpoch})
+		for i := range gr.replicas {
+			go func(i int, u string) {
+				r := fenceResp{i: i}
+				if resp, err := c.Post(u+"/fence", "application/json", bytes.NewReader(body)); err == nil {
+					r.ok = json.NewDecoder(resp.Body).Decode(&r) == nil
+					resp.Body.Close()
+				}
+				ch <- r
+			}(i, gr.replicas[i])
+		}
+		fenced = fenced[:0]
+		higher := int64(0)
+		// Stop as soon as a majority is fenced: a frozen replica cannot stall us.
+		for got := 0; got < len(gr.replicas) && len(fenced) < need; got++ {
+			r := <-ch
+			if !r.ok {
+				continue
 			}
-			ch <- r
-		}(i, gr.replicas[i])
+			if r.Epoch == newEpoch {
+				fenced = append(fenced, r) // newly fenced, or already at this epoch from an earlier attempt
+			} else if r.Epoch > higher {
+				higher = r.Epoch
+			}
+		}
+		if len(fenced) >= need {
+			break
+		}
+		if higher < newEpoch {
+			break // not enough replicas reachable
+		}
+		newEpoch = higher + 1 // someone is already past our epoch: go above it
 	}
-	for got := 0; got < len(gr.replicas) && alive < need; got++ {
-		st := <-ch
-		if !st.ok {
-			continue
-		}
-		i, u := st.i, gr.replicas[st.i]
-		alive++
-		if st.Epoch > maxEpoch {
-			maxEpoch = st.Epoch
-		}
-		if i == old && st.Role == "leader" && st.Epoch >= gr.epoch {
-			// a slow heartbeat, not a dead leader: keep it
-			gr.mu.Lock()
-			gr.down = false
-			gr.mu.Unlock()
-			g.event(gr.id, "failover_cancelled", u+" answered as leader")
-			return
-		}
-		cd := &cand{i, st.LastIndex, st.LastEpoch, st.Epoch}
-		if best == nil || better(cd, best) {
-			best = cd
-		}
-	}
-	if alive < need {
-		g.event(gr.id, "failover_failed", fmt.Sprintf("no quorum: %d/%d replicas reachable", alive, len(gr.replicas)))
+	if len(fenced) < need {
+		g.event(gr.id, "failover_failed", fmt.Sprintf("no quorum: %d/%d replicas fenced at epoch %d", len(fenced), len(gr.replicas), newEpoch))
 		g.reg.Counter("gateway_failover_refused_total", "failovers refused for lack of quorum").Inc()
+		gr.mu.Lock()
+		if newEpoch > gr.epoch {
+			gr.epoch = newEpoch // never reuse an epoch some replica may have adopted
+		}
+		gr.mu.Unlock()
 		return
 	}
-	if best == nil {
-		g.event(gr.id, "failover_failed", "no candidate")
-		return
-	}
-	gr.mu.RLock()
-	newEpoch := gr.epoch + 1
-	gr.mu.RUnlock()
-	if maxEpoch >= newEpoch {
-		newEpoch = maxEpoch + 1
+	best := fenced[0]
+	for _, r := range fenced[1:] {
+		switch {
+		case r.LastEpoch != best.LastEpoch:
+			if r.LastEpoch > best.LastEpoch {
+				best = r
+			}
+		case r.LastIndex != best.LastIndex:
+			if r.LastIndex > best.LastIndex {
+				best = r
+			}
+		case best.i == old && r.i != old: // tie: prefer moving off the suspected node
+			best = r
+		}
 	}
 	// Every other replica, including the old leader, is a peer: if the old
 	// leader comes back it is fenced by the higher epoch, truncates any
@@ -333,17 +332,24 @@ func (g *Gateway) failover(gr *group) {
 		if resp != nil {
 			resp.Body.Close()
 		}
-		g.event(gr.id, "failover_failed", fmt.Sprint(err))
+		g.event(gr.id, "failover_failed", fmt.Sprint("promote: ", err))
+		gr.mu.Lock()
+		gr.epoch = newEpoch
+		gr.mu.Unlock()
 		return
 	}
 	resp.Body.Close()
 	gr.mu.Lock()
 	gr.leader, gr.epoch, gr.down = best.i, newEpoch, false
 	gr.mu.Unlock()
-	g.event(gr.id, "leader_promoted", fmt.Sprintf("%s epoch=%d last_index=%d last_epoch=%d", gr.replicas[best.i], newEpoch, best.last, best.lastE))
+	g.event(gr.id, "leader_promoted", fmt.Sprintf("%s epoch=%d last_index=%d last_epoch=%d", gr.replicas[best.i], newEpoch, best.LastIndex, best.LastEpoch))
 }
 
 // ---------------- request path ----------------
+
+// timeoutHeader matches shard.TimeoutHeader (not imported to keep the gateway
+// independent of the shard package).
+const timeoutHeader = "X-Request-Timeout-Ms"
 
 func (g *Gateway) proxy(route string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -367,6 +373,21 @@ func (g *Gateway) proxy(route string) http.HandlerFunc {
 			prio++
 		}
 
+		// Deadline propagation: the client says how long it will wait; we turn
+		// that into a local deadline, stop waiting in the room when it passes,
+		// skip forwarding if it already has, and pass the remaining budget on.
+		var deadline time.Time
+		hasDL := false
+		if ms, err := strconv.ParseInt(r.Header.Get(timeoutHeader), 10, 64); err == nil && ms > 0 {
+			deadline, hasDL = start.Add(time.Duration(ms)*time.Millisecond), true
+		}
+		ctx := r.Context()
+		if hasDL {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithDeadline(ctx, deadline)
+			defer cancel()
+		}
+
 		code := 0
 		defer func() {
 			g.reg.Counter(fmt.Sprintf(`gateway_requests_total{route=%q,code="%d"}`, route, code), "requests").Inc()
@@ -375,7 +396,13 @@ func (g *Gateway) proxy(route string) http.HandlerFunc {
 
 		if g.cfg.Admission {
 			ws := time.Now()
-			if err := gr.room.acquire(r.Context(), prio); err != nil {
+			if err := gr.room.acquire(ctx, prio); err != nil {
+				if hasDL && time.Now().After(deadline) {
+					code = 504
+					g.reg.Counter("gateway_deadline_dropped_total", "requests dropped because the client's deadline passed").Inc()
+					http.Error(w, `{"status":"deadline_exceeded"}`, 504)
+					return
+				}
 				code = 429
 				w.Header().Set("Retry-After", "1")
 				http.Error(w, `{"status":"waiting_room_full"}`, 429)
@@ -391,9 +418,21 @@ func (g *Gateway) proxy(route string) http.HandlerFunc {
 			http.Error(w, `{"status":"failover_in_progress"}`, 503)
 			return
 		}
+		if hasDL {
+			if time.Until(deadline) <= 0 {
+				code = 504
+				g.reg.Counter("gateway_deadline_dropped_total", "requests dropped because the client's deadline passed").Inc()
+				http.Error(w, `{"status":"deadline_exceeded"}`, 504)
+				return
+			}
+		}
 		req, _ := http.NewRequest("POST", target+"/"+route, bytes.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("X-Trace-Id", trace)
+		if hasDL {
+			// remaining budget, recomputed at send time
+			req.Header.Set(timeoutHeader, strconv.FormatInt(max(1, time.Until(deadline).Milliseconds()), 10))
+		}
 		resp, err := g.client.Do(req)
 		if err != nil {
 			code = 502
@@ -401,7 +440,7 @@ func (g *Gateway) proxy(route string) http.HandlerFunc {
 			return
 		}
 		defer resp.Body.Close()
-		if r.Context().Err() != nil {
+		if resp.StatusCode == 200 && (r.Context().Err() != nil || (hasDL && time.Now().After(deadline))) {
 			// The core did the work but the client already gave up: wasted work.
 			g.reg.Counter("gateway_wasted_work_total", "core work completed after client gave up").Inc()
 		}
@@ -421,6 +460,7 @@ func (g *Gateway) Run() error {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /hold", g.proxy("hold"))
 	mux.HandleFunc("POST /confirm", g.proxy("confirm"))
+	mux.HandleFunc("POST /release", g.proxy("release"))
 	mux.HandleFunc("GET /metrics", g.reg.Handler())
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(200) })
 	mux.HandleFunc("GET /events", func(w http.ResponseWriter, _ *http.Request) {
