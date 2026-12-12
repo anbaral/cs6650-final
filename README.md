@@ -26,7 +26,7 @@ Local numbers use a simulated 5 ms durable-write delay per replica; absolute val
 
 ## Hardening after HW9 (Dec 1)
 
-`results/after-fixes/` holds re-runs on the current code. The top-level `results/*.json` stay as the HW9 baseline the report cites.
+`results/after-fixes/` holds re-runs on the current code. The top-level `results/*.json` stay as the HW9 baseline the report cites. The two large raw files (`surge.json.gz`, `failover.json.gz`) are gzipped; read them with `gunzip -k`.
 
 | Change | Where | Why |
 |---|---|---|
@@ -46,6 +46,8 @@ E2 surge, baseline → after:
 | Booked after the surge | 5,327 / 5,706 | 5,132 / 5,132 (see note) | 5,709 / 5,715 | 5,690 / 5,693 |
 | Core work wasted on clients who had left | 22,910 | 4,686 | 0 | 0 |
 | Client timeouts | 59,857 | 37,139 | 0 | 0 |
+
+Note on wasted work: the HW9 baseline counted every request the core finished after its client had left, whatever the status. The new gateway counts only successful (200) ones, plus those past the propagated deadline, so part of the drop from 22,910 to 4,686 comes from the narrower definition. Re-run the baseline with the new metric before quoting this number.
 
 Note: in the no-admission runs on this laptop the load generator itself ran out of ephemeral ports ("can't assign requested address"). It generated about 17k arrivals instead of 22k, so compare the shape (recovery and relapse), not the absolute counts.
 

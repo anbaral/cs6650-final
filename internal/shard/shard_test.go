@@ -547,3 +547,36 @@ func TestDeadlineDroppedWhileQueued(t *testing.T) {
 	}
 	resp.Body.Close()
 }
+
+// An idle leader keeps sending heartbeats, so check-quorum does not treat a
+// quiet shard as one that has lost its majority.
+func TestIdleLeaderKeepsQuorumContact(t *testing.T) {
+	g := newGroup(t, 3) // CheckQuorum 400ms
+	if _, ok := book(t, g[0].url, "p0"); !ok {
+		t.Fatal("booking failed")
+	}
+	waitConverged(t, g)
+	time.Sleep(1200 * time.Millisecond) // three CheckQuorum windows with no writes
+	if !g[0].node.quorumContact() {
+		t.Fatal("idle leader lost quorum contact")
+	}
+}
+
+// /status must answer while a write holds n.mu, or the coordinator's short
+// heartbeat times out and fails over a leader that is only busy.
+func TestStatusAnswersWhileLockHeld(t *testing.T) {
+	g := newGroup(t, 3)
+	g[0].node.mu.Lock()
+	defer g[0].node.mu.Unlock()
+	c := &http.Client{Timeout: 200 * time.Millisecond}
+	resp, err := c.Get(g[0].url + "/status")
+	if err != nil {
+		t.Fatalf("status blocked behind the write lock: %v", err)
+	}
+	defer resp.Body.Close()
+	var st struct{ Role string }
+	_ = json.NewDecoder(resp.Body).Decode(&st)
+	if st.Role != "leader" {
+		t.Fatalf("role=%q want leader", st.Role)
+	}
+}

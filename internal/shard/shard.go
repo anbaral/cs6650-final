@@ -131,8 +131,10 @@ type peer struct {
 	// without n.mu by commit-status checks.
 	match   atomic.Int64
 	contact atomic.Int64
-	notify  chan struct{}
-	stopped chan struct{}
+	// lastSent: when the sender last sent anything (sender goroutine only).
+	lastSent time.Time
+	notify   chan struct{}
+	stopped  chan struct{}
 }
 
 type Node struct {
@@ -157,6 +159,8 @@ type Node struct {
 	// epochA mirrors epoch for lock-free reads by replication goroutines
 	// (the leader holds mu while it waits for their acks).
 	epochA atomic.Int64
+	// roleA mirrors role so /status can answer while a write holds mu.
+	roleA  atomic.Value
 	fenced atomic.Bool
 	http   *http.Client
 	reg    *metrics.Registry
@@ -176,8 +180,9 @@ func New(cfg Config) *Node {
 			MaxIdleConnsPerHost: 64, MaxConnsPerHost: 64}},
 		reg: metrics.NewRegistry(),
 	}
+	n.setRole(n.role)
 	if cfg.Leader {
-		n.role = "leader"
+		n.setRole("leader")
 	}
 	if n.cfg.CheckQuorum <= 0 {
 		n.cfg.CheckQuorum = 3 * time.Second
@@ -286,7 +291,7 @@ func (n *Node) commit(op *Op) error {
 				// writes so the coordinator can fail over, but keep the senders
 				// running; maybeResume brings us back if the majority returns
 				// and nobody has superseded us.
-				n.role = "stepped_down"
+				n.setRole("stepped_down")
 				n.reg.Counter("shard_stepdowns_total", "leader step-downs").Inc()
 			}
 			return errPending
@@ -327,6 +332,12 @@ func (n *Node) stopPeers() {
 	}
 	n.peers = nil
 	n.peersA.Store(nil)
+}
+
+// heartbeatEvery: an idle leader still contacts each follower this often, so
+// check-quorum does not mistake a quiet shard for a lost majority.
+func (n *Node) heartbeatEvery() time.Duration {
+	return min(time.Second, n.cfg.CheckQuorum/3)
 }
 
 func (n *Node) majority() int { return (len(n.cfg.Peers)+1)/2 + 1 }
@@ -402,7 +413,7 @@ func (n *Node) replay(w http.ResponseWriter, key string, res *Result, dl time.Ti
 // majority answers it again at its own epoch. Caller holds n.mu.
 func (n *Node) maybeResume() {
 	if n.role == "stepped_down" && !n.fenced.Load() && n.peersA.Load() != nil && n.quorumContact() {
-		n.role = "leader"
+		n.setRole("leader")
 		n.reg.Counter("shard_resumes_total", "leaders that resumed after regaining a quorum").Inc()
 		log.Printf("[%s] regained quorum, resuming leadership at epoch %d", n.cfg.ID, n.epoch)
 	}
@@ -418,10 +429,16 @@ func (n *Node) writeFailed(w http.ResponseWriter, err error) {
 	n.notLeader(w)
 }
 
+// setRole changes the role and its lock-free mirror. Caller holds n.mu.
+func (n *Node) setRole(r string) {
+	n.role = r
+	n.roleA.Store(r)
+}
+
 // stepDown stops replicating and gives up leadership. Caller holds n.mu.
 func (n *Node) stepDown(role string) {
 	n.stopPeers()
-	n.role = role
+	n.setRole(role)
 }
 
 func (n *Node) startPeers(urls []string) {
@@ -497,10 +514,12 @@ func (n *Node) sender(p *peer) {
 			batch := append([]Op(nil), n.log[p.next-1:end]...)
 			n.logMu.RUnlock()
 			// A follower that is fully caught up only needs a heartbeat when it
-			// might not know our prefix yet (just after promotion).
-			if len(batch) == 0 && p.match.Load() >= prev {
+			// might not know our prefix yet (just after promotion), or when we
+			// have been quiet for heartbeatEvery() (keeps check-quorum contact fresh).
+			if len(batch) == 0 && p.match.Load() >= prev && time.Since(p.lastSent) < n.heartbeatEvery() {
 				break
 			}
+			p.lastSent = time.Now()
 
 			// Always the epoch we were started for: if this node has since been
 			// demoted and learned a newer epoch, a sender that has not stopped yet
@@ -769,8 +788,8 @@ func (n *Node) handleRelease(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, Result{Status: "not_held", Flight: ref.flight, Seat: ref.seat})
 		return
 	}
-	if err := n.write(&Op{Type: "release", Flight: ref.flight, Seat: ref.seat, HoldID: holdID}); err != nil && !errors.Is(err, errPending) {
-		n.notLeader(w)
+	if err := n.write(&Op{Type: "release", Flight: ref.flight, Seat: ref.seat, HoldID: holdID}); err != nil {
+		n.writeFailed(w, err) // pending: 503 commit_pending, like hold and confirm
 		return
 	}
 	n.reg.Counter("shard_holds_released_total", "holds released early by their client").Inc()
@@ -914,7 +933,7 @@ func (n *Node) handlePromote(w http.ResponseWriter, r *http.Request) {
 	n.epoch = req.Epoch
 	n.epochA.Store(req.Epoch)
 	n.fenced.Store(false)
-	n.role = "leader"
+	n.setRole("leader")
 	n.startPeers(req.Peers)
 	n.mu.Unlock()
 	// Raft's no-op: entries inherited from earlier epochs only count as
@@ -958,14 +977,18 @@ func (n *Node) handleFence(w http.ResponseWriter, r *http.Request) {
 }
 
 func (n *Node) handleStatus(w http.ResponseWriter, _ *http.Request) {
-	n.mu.Lock()
-	n.maybeResume()
-	role := n.role
+	// Never wait for n.mu here: a leader holds it for the whole of a write, and
+	// under load the coordinator's 100 ms heartbeat would time out and trigger a
+	// needless failover of a leader that is slow but healthy.
+	if n.mu.TryLock() {
+		n.maybeResume()
+		n.mu.Unlock()
+	}
+	role, _ := n.roleA.Load().(string)
 	if role == "leader" && n.fenced.Load() {
 		role = "fenced"
 	}
-	st := map[string]any{"id": n.cfg.ID, "role": role, "epoch": n.epoch, "last_index": n.lastIndex(), "last_epoch": n.lastEpoch()}
-	n.mu.Unlock()
+	st := map[string]any{"id": n.cfg.ID, "role": role, "epoch": n.epochA.Load(), "last_index": n.lastIndex(), "last_epoch": n.lastEpoch()}
 	writeJSON(w, 200, st)
 }
 
