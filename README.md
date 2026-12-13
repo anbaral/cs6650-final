@@ -1,63 +1,139 @@
-# SkyReroute — local prototype
+# SkyReroute
 
-Disruption-first airline booking service (CS6650 final project). Go standard library only.
+**A disruption-first airline booking and rebooking service.** CS6650 Building Scalable Distributed Systems, final project, by Ankit Baral and Soham Santra.
+
+When an airline cancels hundreds of flights at once (Southwest, December 2022; Delta after the CrowdStrike outage, July 2024), its booking systems fail exactly when they are needed most. Stranded passengers all retry in the same few minutes, and three things go wrong:
+
+- **Overselling.** Replicas disagree on who owns a seat, so the same seat is sold twice.
+- **Collapse.** Queues and retries push the core past capacity, so throughput *falls* as load rises.
+- **Unfairness.** Whoever refreshes fastest gets the scarce seats, not whoever needs them most.
+
+We built SkyReroute to treat that disruption as the main design case, and we measured each failure mode on AWS across three availability zones.
+
+## Graded components
+
+| Component | Where |
+|---|---|
+| **Code** | This repository. Go, standard library only: `cmd/`, `internal/`. Experiment harness: `internal/bench`. Analysis: `analysis/`. AWS: `deploy/`. History: [commits](https://github.com/anbaral/cs6650-final/commits/main), [pull requests](https://github.com/anbaral/cs6650-final/pulls?q=is%3Apr) and [issues](https://github.com/anbaral/cs6650-final/issues?q=is%3Aissue) |
+| **Project management** | [`report/final/SkyReroute_Project_Management.pdf`](report/final/SkyReroute_Project_Management.pdf): how we broke the problem down, plan vs. actual, who did what, design changes, problems we hit |
+| **Experiments report** (≤5 pages) | [`report/final/SkyReroute_Experiments_Report.pdf`](report/final/SkyReroute_Experiments_Report.pdf): E1–E7, each with purpose, tradeoff, results, analysis and limitations |
+| **Presentation slides** | [`report/final/SkyReroute_Slides.pdf`](report/final/SkyReroute_Slides.pdf) |
+| Supporting write-ups | [`report/final/inventory_and_resilience.md`](report/final/inventory_and_resilience.md): the fencing design note and long-form E3/E4/E4b/E7. HW9 proposal: [`report/SkyReroute_HW9_Project_Liftoff.pdf`](report/SkyReroute_HW9_Project_Liftoff.pdf) |
+
+## What we built
 
 ```
+ clients ──► gateway ──► shard 0: leader + 2 followers   (majority-acknowledged replicated log)
+            │ routing     shard 1: leader + 2 followers
+            │ waiting room ...
+            │ failure detector ── fence a majority at epoch+1 ──► promote the most up-to-date follower
+            └─ /metrics /events /topology ──► Disruption Copilot (read-only) ──► "what is wrong, what to do"
+ cancellation stream ──► priority rebooking engine ──► notifications
+```
+
+- **Inventory core** (`internal/shard`). Seats are sharded by flight. Each shard has three replicas: one leader takes writes and acknowledges a write once a majority stores it.
+  - Seat holds carry a TTL. Expired holds are released in batches.
+  - An idempotency cache makes client retries safe.
+  - Epochs act like Raft terms. A replica truncates any log tail that diverges from the leader's, and a leader steps down when it loses contact with a majority (check-quorum).
+  - A `naive` mode gives the Dynamo-style baseline for E3.
+- **Gateway** (`internal/gateway`).
+  - Routes each request to its shard.
+  - Runs a priority waiting room that caps in-flight work per shard.
+  - Propagates deadlines (`X-Request-Timeout-Ms`) and stamps trace IDs.
+  - Runs a heartbeat failure detector with **fence-then-promote** failover. It promotes a follower only with a fenced majority, so an old leader can never commit again.
+- **Client** (`internal/client`). Idempotency keys, plus capped exponential backoff with full jitter.
+- **Disruption path.** An event stream with consumer groups (`internal/eventlog`, a Kafka stand-in) and a priority rebooking engine (`internal/rebook`).
+- **Disruption Copilot** (`internal/copilot`).
+  - A separate read-only process. It turns the last 30 s of metrics and failover events into a ~3.6 KB digest.
+  - It asks an LLM (Bedrock, Anthropic, or any OpenAI-compatible server) for conditions, affected shards and actions, chosen from fixed lists.
+  - If the model times out, returns an invalid answer, or the budget runs out, deterministic rules answer instead. It is never on the booking path.
+- **Observability.** Every process exposes Prometheus metrics. The Prometheus + Grafana stack and dashboard are in `deploy/observability`.
+- **Bench** (`internal/bench`).
+  - Starts real multi-process clusters, locally or across EC2 hosts through `skyreroute agent`.
+  - Generates open-loop or closed-loop load.
+  - Injects faults (SIGKILL, SIGSTOP/SIGCONT, restart).
+  - Audits every acknowledged booking afterwards.
+
+## Results at a glance (AWS, 8 × c5.large, us-west-2, replicas in 3 AZs)
+
+| | Result | Target |
+|---|---|---|
+| E1 scaling | 87 → 661 bookings/s from 1 to 8 shards (95% of linear); a hot spot stays at one shard's capacity | ≥80% ✓ |
+| E2 surge | Waiting room: healthy 4 s after a 3× surge, 0 timeouts. Without it: ~58k timeouts, 18 s to recover | ✓ |
+| E3 contention | 0 seats sold twice in 10 trials. The any-replica baseline sold 129–158 seats twice per trial | 0 ✓ |
+| E4 failover | Leader replaced in 252–276 ms; client gap under 0.35 s; 0 of ~50k bookings lost | <1 s ✓ |
+| E4b stale leader | 0 of ~64k writes sent to a deposed leader acknowledged; promotion refused when 2 of 3 replicas are down | 0 ✓ |
+| E5 fairness | P0 passengers 100% rebooked same-day, vs. ~38% first-come-first-served | ≥95% ✓ |
+| E6 Copilot | 33 labelled incidents: rules 100% exact; a local 3B LLM 30% (finds every failover, misses overload and hot spots), p50 12.7 s; a hung model falls back within the timeout; polling 10×/s left booking p99 unchanged | never block bookings ✓ |
+| E7 worst case | Hot spot + surge + frozen leader at once: still 0 lost and 0 double-sold. P0 surge success stays ~48%, because one leader owns each hot flight | P0 ≥95% ✗ |
+
+Every replicated write includes a **simulated 5 ms durable-write delay**, so absolute capacity reflects that delay, not the hardware.
+
+## Running it
+
+```sh
 go build -o bin/skyreroute ./cmd/skyreroute
-./bin/skyreroute bench all -results results     # ~10 min; starts real multi-process clusters on 127.0.0.1:7100-7300
+go test -race ./...
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-.venv/bin/python analysis/plots.py results       # -> figures/*.png, results/summary.json
-.venv/bin/python report/build_report.py          # -> report/SkyReroute_HW9_Project_Liftoff.pdf
+
+./bin/skyreroute bench all -results results            # E1–E5, E4b, E7 locally (~15 min, ports 7100–7300)
+./bin/skyreroute bench scaling|surge|contention|failover|rejoin|fairness|worstcase [-quick]
+.venv/bin/python analysis/plots.py results figures      # figures + results/summary.json
+.venv/bin/python analysis/worstcase.py results/aws-final figures/aws-final
 ```
 
-Single experiments: `bench scaling|surge|contention|failover|rejoin|fairness|worstcase [-quick]`.
-(`surge`, `failover`, `rejoin` and `worstcase` read capacity from `<results>/scaling.json`, so run `scaling` first.)
-The combined worst case has its own plot script: `.venv/bin/python analysis/worstcase.py results/after-fixes figures` → `figures/e7_worstcase.png`.
+`surge`, `failover`, `rejoin`, `worstcase` and `incidents` read capacity from `<results>/scaling.json`, so run `scaling` first.
+
+**Copilot (E6)**
+
+```sh
+./bin/skyreroute bench incidents -results results/copilot          # stage 33 labelled incidents (~20 min)
+./bin/skyreroute bench copilot-overhead -results results/copilot   # booking latency with and without the copilot
+./bin/skyreroute copilot eval -backend rules  -out results/copilot/eval_rules.json
+./bin/skyreroute copilot eval -backend broken -timeout 2s -out results/copilot/eval_broken.json   # model outage
+# any OpenAI-compatible model server, e.g. a local one:
+#   pip install mlx-lm && mlx_lm.server --model mlx-community/Qwen2.5-3B-Instruct-4bit --port 8080
+./bin/skyreroute copilot eval -backend openai -base-url http://127.0.0.1:8080 -model mlx-community/Qwen2.5-3B-Instruct-4bit -timeout 60s -max-tokens 500 -in-price 0 -out-price 0 -out results/copilot/eval_llm.json
+# or: -backend bedrock -model <bedrock model or inference-profile id>   |   -backend anthropic -model <model> (ANTHROPIC_API_KEY)
+./bin/skyreroute copilot watch -gateway http://127.0.0.1:7100      # live, one JSON report every 5 s
+```
+
+**Demo with dashboards**
+
+```sh
+./bin/skyreroute bench demo                                   # 4-shard cluster + surge at 30 s, leader crash at 70 s, frozen leader at 100 s
+docker compose -f deploy/observability/docker-compose.yml up -d   # Grafana on http://localhost:3000 (dashboard "SkyReroute")
+./bin/skyreroute copilot watch
+```
+
+**AWS**
+
+`deploy/aws-bench.sh up | run [exp] | status | fetch | down` uses whatever AWS credentials are in the environment. It brings up 6 shard hosts (two per AZ across `us-west-2a/b/c`), a gateway host and a load-generator host, all `c5.large`. The load generator runs `skyreroute bench ... -shard-hosts ... -gateway-host ...` and controls processes on the other hosts through `skyreroute agent`. `OUT=<dir>` keeps a run apart from the others. Every instance terminates itself after 3 hours, and `down` deletes everything by tag. A full suite takes about 13 minutes and costs about $0.30.
+
+## Repository map
 
 | Path | What |
 |---|---|
-| internal/shard | replica: seat state machine, replicated log (Raft-style prev-index/epoch check, divergent-tail truncation on rejoin), epoch fencing, hold TTL reaper, idempotency; `naive` mode = Dynamo-style baseline. `go test -race ./internal/shard` |
-| internal/gateway | routing, priority waiting room, heartbeat failover + promotion (needs a reachable majority; picks the most up-to-date log), trace IDs, /metrics, /events, /topology |
-| internal/client | booking client: idempotency keys, capped exponential backoff with full jitter |
-| internal/eventlog | in-memory event stream with consumer-group offsets (Kafka stand-in) |
-| internal/rebook | FCFS vs priority rebooking engine |
-| internal/bench | cluster launcher (kill / pause / resume / restart) + experiments E1–E5, E4b `rejoin` (stale-leader fencing, restart catch-up, two-replica loss) and E7 `worstcase` (hot spot + surge + frozen leader + abandoned holds at once) with invariant audits |
+| `internal/shard` | Replica: seat state machine, replicated log, fencing, rejoin, reaper, idempotency. `go test -race ./internal/shard` |
+| `internal/gateway` | Routing, waiting room, failure detector and fence-then-promote, `/metrics`, `/events`, `/topology` |
+| `internal/copilot` | Metrics digest, rule fallback, Bedrock (SigV4, stdlib), Anthropic and OpenAI-compatible clients, evaluation |
+| `internal/bench` | Cluster launcher (local and multi-host), experiments E1–E7, incident staging, demo |
+| `deploy/` | `aws-bench.sh`; `observability/` (Prometheus, Grafana, dashboard) |
+| `results/` | Raw JSON for every run. HW9 baseline at top level; `after-fixes/` local re-runs; `aws/` and `aws-final/` two independent AWS runs; `copilot/` E6 (and `copilot-dev/`, the tuning set) |
+| `figures/` | Plots generated from `results/` |
+| `report/` | HW9 proposal and its build script; `final/` the final PDFs and their build scripts (every number is read from `results/`) |
 
-Local numbers use a simulated 5 ms durable-write delay per replica; absolute values are illustrative.
+## Project history
 
-Final-report write-ups for the inventory core (why fence-then-promote instead of etcd, E3, E4, E4b, E7): [`report/final/inventory_and_resilience.md`](report/final/inventory_and_resilience.md).
+- **Nov 4–15.** Proposal. The team went from three people to two, and we re-scoped.
+- **Nov 16–22.** Local prototype and E1–E5. HW9 report.
+- **Nov 23 – Dec 1.**
+  - Soham added fencing and safe rejoin of deposed leaders (PR #2).
+  - He also fixed the E2 hold-expiry relapse and added deadline propagation (PR #3).
+- **Dec 12.**
+  - Ankit reviewed and fixed #2 and #3 and merged them.
+  - Ankit built the multi-host bench and ran the first AWS run.
+  - Soham ran E7 and a second AWS run, and wrote the inventory sections (PR #4).
+- **Dec 12–13.** Ankit built the Disruption Copilot and E6, the observability stack, and the final reports and slides.
 
-## Hardening after HW9 (Dec 1)
-
-`results/after-fixes/` holds re-runs on the current code. The top-level `results/*.json` stay as the HW9 baseline the report cites. The two large raw files (`surge.json.gz`, `failover.json.gz`) are gzipped; read them with `gunzip -k`.
-
-| Change | Where | Why |
-|---|---|---|
-| Expired holds are released in batches (≤128 seats per log entry, ≤4 entries per 200 ms tick, lock released between them) | `shard.reaper` | E2's second collapse: thousands of orphaned holds expiring together took one replicated write each and starved new bookings |
-| Deadline propagation: the client sends `X-Request-Timeout-Ms`; the gateway and shard turn it into a local deadline and skip work for callers that have already left | `client`, `gateway.proxy`, `shard` | Less core work for nobody (E2 wasted work) |
-| A leader no longer abdicates over slow acks. A write that misses the 750 ms commit timeout is kept, applied and answered `503 commit_pending`; the client's retry (same idempotency key) is answered only once the entry has committed | `shard.commit`, `shard.replay` | Under overload, all 4 leaders stepped down permanently (old code too) and the shard never came back |
-| Check-quorum: stop taking writes after `CheckQuorum` (3 s) with no majority contact; resume automatically if the majority returns and no newer epoch exists | `shard.maybeResume` | Lets the coordinator fail over during a real partition without killing shards that are just slow |
-| Failover = fence a majority at the new epoch (`POST /fence`, like a Raft vote), then promote the most up-to-date fenced replica | `gateway.failover` | Closes a window where a slow, not dead, old leader could commit with one follower and have that acknowledged write overwritten by the new leader |
-| Idempotent replays require the original entry to be committed (current-epoch majority); a promoted leader commits a no-op first | `shard.committed` | A retry could be answered "done" for an entry stored on only one replica |
-| `POST /release` (by hold ID or the hold's idempotency key) and `client.ReleaseOnGiveUp`, **off by default** | `shard`, `client` | Measured: without admission control it made things worse (6,699 vs 8,871 booked), and with the waiting room it made no difference |
-
-E2 surge, baseline → after:
-
-| | No admission: baseline | No admission: after | Waiting room: baseline | Waiting room: after |
-|---|---|---|---|---|
-| Healthy again after the surge | 12 s, then **relapsed at 44 s**, never recovered | **12 s, stayed healthy** | 4 s | 4 s (one 1-second p99 blip at 36 s, all booked) |
-| Booked after the surge | 5,327 / 5,706 | 5,132 / 5,132 (see note) | 5,709 / 5,715 | 5,690 / 5,693 |
-| Core work wasted on clients who had left | 22,910 | 4,686 | 0 | 0 |
-| Client timeouts | 59,857 | 37,139 | 0 | 0 |
-
-Note on wasted work: the HW9 baseline counted every request the core finished after its client had left, whatever the status. The new gateway counts only successful (200) ones, plus those past the propagated deadline, so part of the drop from 22,910 to 4,686 comes from the narrower definition. Re-run the baseline with the new metric before quoting this number.
-
-Note: in the no-admission runs on this laptop the load generator itself ran out of ephemeral ports ("can't assign requested address"). It generated about 17k arrivals instead of 22k, so compare the shape (recovery and relapse), not the absolute counts.
-
-Regression runs after the changes (`results/after-fixes/`): contention (safe) 0 seats sold twice in 5 of 5 trials, with every abandoned hold resold; failover promotes in 253–256 ms with 0 lost; rejoin shows 0 of about 17k stale-leader writes acknowledged and a refused promotion when two replicas are down. Tests: `go test -race ./internal/shard` (10 tests).
-
-## Running on AWS
-
-`deploy/aws-bench.sh up | run | status | fetch | down` runs the same experiments on EC2 with whatever AWS credentials are in the environment: 6 shard hosts (two per AZ across `us-west-2a/b/c`, so each shard's three replicas are in three different AZs), one gateway host and one load-generator host, all `c5.large`. The load generator runs `skyreroute bench ... -shard-hosts ... -gateway-host ...`, which starts, kills, pauses and restarts processes on the other machines through `skyreroute agent`. Every instance terminates itself after 3 hours as a cost cap.
-
-`results/aws/` holds the Dec 12 run (code at the merge of #3); `results/aws/rep2/` repeats scaling and surge. `results/aws-final/` is a second full run on fresh instances that also includes E7 `worstcase` (`OUT=aws-final deploy/aws-bench.sh up|run all|fetch|down`; figures in `figures/aws-final/`). `OUT=<dir>` keeps a run apart from `results/aws/`, and `deploy/aws-bench.sh seed` copies an existing `scaling.json` to the load generator so a single capacity-dependent experiment can run without re-measuring. Figures: `.venv/bin/python analysis/plots.py results/aws figures/aws`. The full suite takes about 13 minutes; the whole session, including the repeat, ran 8 instances for about 22 minutes (roughly $0.30).
+Details are in the project-management PDF.
