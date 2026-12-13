@@ -302,10 +302,14 @@ func (e Env) Rejoin() {
 // staleWrites sends holds straight to a (possibly deposed) replica, bypassing
 // the gateway, and counts how many it acknowledged.
 func staleWrites(url string, flights []string, shards int, d time.Duration) (attempts, acks int) {
+	return staleWritesTo(url, flights, shards, 0, d)
+}
+
+func staleWritesTo(url string, flights []string, shards, target int, d time.Duration) (attempts, acks int) {
 	hc := &http.Client{Timeout: 2 * time.Second}
 	var s0 []string
 	for _, f := range flights {
-		if gateway.ShardFor(f, shards) == 0 {
+		if gateway.ShardFor(f, shards) == target {
 			s0 = append(s0, f)
 		}
 	}

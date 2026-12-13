@@ -6,3 +6,4 @@ __pycache__/
 bench-run.log
 results/logs/
 .aws-bench/
+results/**/logs/

@@ -391,6 +391,7 @@ func (g *Gateway) proxy(route string) http.HandlerFunc {
 		code := 0
 		defer func() {
 			g.reg.Counter(fmt.Sprintf(`gateway_requests_total{route=%q,code="%d"}`, route, code), "requests").Inc()
+			g.reg.Counter(fmt.Sprintf(`gateway_shard_responses_total{shard="%d",code="%d"}`, gr.id, code), "responses per shard").Inc()
 			g.reg.Histogram("gateway_request_seconds", "end-to-end gateway latency").Observe(time.Since(start))
 		}()
 
@@ -473,7 +474,8 @@ func (g *Gateway) Run() error {
 		var out []map[string]any
 		for _, gr := range g.groups {
 			gr.mu.RLock()
-			out = append(out, map[string]any{"shard": gr.id, "leader": gr.replicas[gr.leader], "epoch": gr.epoch, "down": gr.down})
+			out = append(out, map[string]any{"shard": gr.id, "leader": gr.replicas[gr.leader], "epoch": gr.epoch, "down": gr.down,
+				"replicas": gr.replicas, "admission": g.cfg.Admission})
 			gr.mu.RUnlock()
 		}
 		w.Header().Set("Content-Type", "application/json")

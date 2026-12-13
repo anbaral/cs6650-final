@@ -3,10 +3,16 @@
 //	skyreroute shard   -id s0r0 -shard 0 -addr :7200 -peers http://...,http://... -leader
 //	skyreroute gateway -addr :7100 -groups "u1,u2,u3;u4,u5,u6" -admission -failover
 //	skyreroute bench   scaling|surge|contention|failover|rejoin|fairness|worstcase|all [-quick] [-shard-hosts ip,ip,... -gateway-host ip]
+//	skyreroute bench   incidents|copilot-overhead   (E6: stage labelled incidents / measure copilot load)
+//	skyreroute bench   demo   (cluster on fixed ports + scripted incidents, for Grafana and the copilot)
 //	skyreroute agent   -addr 0.0.0.0:7000   (process control for multi-machine runs)
+//	skyreroute copilot watch -gateway http://127.0.0.1:7100 [-backend rules|bedrock|anthropic -model ...]
+//	skyreroute copilot eval  -incidents results/copilot/incidents.json -backend bedrock -model ... -out ...
 package main
 
 import (
+	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"log"
@@ -16,6 +22,7 @@ import (
 	"time"
 
 	"skyreroute/internal/bench"
+	"skyreroute/internal/copilot"
 	"skyreroute/internal/gateway"
 	"skyreroute/internal/shard"
 )
@@ -29,7 +36,7 @@ func split(s, sep string) []string {
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: skyreroute shard|gateway|bench ...")
+		fmt.Fprintln(os.Stderr, "usage: skyreroute shard|gateway|bench|agent|copilot ...")
 		os.Exit(2)
 	}
 	log.SetFlags(log.Ltime | log.Lmicroseconds)
@@ -93,7 +100,8 @@ func main() {
 		self, _ = filepath.Abs(self)
 		env := bench.Env{Bin: self, Results: *results, Quick: *quick}
 		run := map[string]func(){"scaling": env.Scaling, "surge": env.Surge, "contention": env.Contention,
-			"failover": env.Failover, "rejoin": env.Rejoin, "fairness": env.Fairness, "worstcase": env.WorstCase}
+			"failover": env.Failover, "rejoin": env.Rejoin, "fairness": env.Fairness, "worstcase": env.WorstCase,
+			"incidents": env.Incidents, "copilot-overhead": env.CopilotOverhead, "demo": env.Demo}
 		if exp == "all" {
 			for _, k := range []string{"scaling", "surge", "contention", "failover", "rejoin", "fairness", "worstcase"} {
 				run[k]()
@@ -105,7 +113,82 @@ func main() {
 			log.Fatalf("unknown experiment %q", exp)
 		}
 		f()
+	case "copilot":
+		runCopilot(os.Args[2:])
 	default:
 		log.Fatalf("unknown command %q", os.Args[1])
+	}
+}
+
+func runCopilot(args []string) {
+	if len(args) < 1 {
+		log.Fatal("copilot needs watch or eval")
+	}
+	fs := flag.NewFlagSet("copilot", flag.ExitOnError)
+	backend := fs.String("backend", "rules", "rules | bedrock | anthropic | openai (any /v1/chat/completions server) | broken (simulated outage)")
+	baseURL := fs.String("base-url", "http://127.0.0.1:8080", "server for -backend openai")
+	model := fs.String("model", "", "model id (Bedrock model or inference-profile id, or Anthropic model)")
+	region := fs.String("region", "us-west-2", "Bedrock region")
+	timeout := fs.Duration("timeout", 10*time.Second, "give up on the model after this long and use the rules")
+	maxTok := fs.Int("max-tokens", 400, "output token cap per call")
+	budget := fs.Float64("budget", 1.0, "stop calling the model after spending this many USD")
+	inPrice := fs.Float64("in-price", 0.80, "USD per million input tokens")
+	outPrice := fs.Float64("out-price", 4.00, "USD per million output tokens")
+	gw := fs.String("gateway", "http://127.0.0.1:7100", "gateway URL (watch)")
+	every := fs.Duration("every", 5*time.Second, "analysis interval (watch)")
+	window := fs.Duration("window", 30*time.Second, "digest window (watch)")
+	incPath := fs.String("incidents", "results/copilot/incidents.json", "labelled incidents (eval)")
+	out := fs.String("out", "", "write the evaluation JSON here (eval)")
+	fs.Parse(args[1:])
+
+	cp := &copilot.Copilot{Timeout: *timeout, MaxTokens: *maxTok, BudgetUSD: *budget, InPerMTok: *inPrice, OutPerMTok: *outPrice}
+	switch *backend {
+	case "rules":
+	case "bedrock":
+		cp.Model = &copilot.Bedrock{Region: *region, Model: *model}
+	case "anthropic":
+		cp.Model = &copilot.Anthropic{Model: *model}
+	case "openai":
+		cp.Model = &copilot.OpenAICompat{BaseURL: *baseURL, Model: *model}
+	case "broken":
+		cp.Model = copilot.Broken{Delay: time.Hour}
+	default:
+		log.Fatalf("unknown backend %q", *backend)
+	}
+	ctx := context.Background()
+	switch args[0] {
+	case "watch":
+		col := copilot.NewCollector(*gw, time.Second, int(window.Seconds())+10)
+		go col.Run(ctx)
+		for range time.Tick(*every) {
+			r := cp.Analyze(ctx, col.Digest(*window, 5*time.Second))
+			b, _ := json.Marshal(r)
+			fmt.Println(string(b))
+		}
+	case "eval":
+		incs, err := copilot.LoadIncidents(*incPath)
+		if err != nil {
+			log.Fatal(err)
+		}
+		name := *backend
+		if *model != "" {
+			name += ":" + *model
+		}
+		res := copilot.Eval(ctx, cp, name, incs)
+		for _, g := range res.Graded {
+			log.Printf("%-30s truth=%v %v | got=%v %v actions=%v src=%s %.0fms %s", g.ID, g.Truth, g.TruthShards,
+				g.Report.Conditions, g.Report.Shards, g.Report.Actions, g.Report.Source, g.Report.LatencyMs, g.Report.FallbackReason)
+		}
+		log.Printf("%s: exact %.0f%%, shards %.0f%%, actions %.0f%%, fallback %.0f%%, p50 %.0fms p95 %.0fms, %.0f in / %.0f out tokens, $%.5f per incident ($%.4f total)",
+			name, res.ExactPct, res.ShardsPct, res.ActionsPct, res.FallbackPct, res.P50Ms, res.P95Ms, res.MeanInTok, res.MeanOutTok, res.CostPerInc, res.TotalCost)
+		if *out != "" {
+			b, _ := json.MarshalIndent(res, "", "  ")
+			if err := os.WriteFile(*out, b, 0o644); err != nil {
+				log.Fatal(err)
+			}
+			log.Printf("wrote %s", *out)
+		}
+	default:
+		log.Fatalf("unknown copilot command %q", args[0])
 	}
 }
