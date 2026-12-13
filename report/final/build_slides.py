@@ -104,7 +104,7 @@ c.drawString(1.2 * 72, H / 2 - 60, "Ankit Baral · Soham Santra   |   CS6650 Bui
 c.drawString(1.2 * 72, H / 2 - 85, "github.com/anbaral/cs6650-final")
 
 # 2 problem
-slide("When a hub melts down, booking systems fail exactly when needed", "Why we built it")
+slide("Booking systems fail exactly when a hub melts down", "Why we built it")
 bullets(["Southwest, Dec 2022: ~16,900 cancellations; a record $140M DOT penalty. Delta after CrowdStrike, Jul 2024: ~7,000 cancellations over five days.",
          "Stranded passengers all retry in the same few minutes. Three things go wrong:",
          "&nbsp;&nbsp;&nbsp;&nbsp;<b>Overselling</b>: replicas disagree on who owns a seat",
