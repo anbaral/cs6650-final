@@ -75,8 +75,9 @@ def img(path, x, y_top, w):
     return y_top - h
 
 
-def table(rows, x, y, widths):
-    data = [[Paragraph(str(v), cellb if i == 0 else cell) for v in r] for i, r in enumerate(rows)]
+def table(rows, x, y, widths, cs=None, cbs=None):
+    cs, cbs = cs or cell, cbs or cellb
+    data = [[Paragraph(str(v), cbs if i == 0 else cs) for v in r] for i, r in enumerate(rows)]
     t = Table(data, colWidths=widths)
     style = [("LINEBELOW", (0, 0), (-1, 0), 1, INK2), ("VALIGN", (0, 0), (-1, -1), "TOP"),
              ("TOPPADDING", (0, 0), (-1, -1), 5), ("BOTTOMPADDING", (0, 0), (-1, -1), 5)]
@@ -138,16 +139,145 @@ text([f"<b>Without</b>: goodput collapses; {f0(o['client_timeouts'])} timeouts; 
       "Fixed on the way: a second collapse when thousands of orphaned holds expired at once (now batched)."],
      M + 8.3 * 72, TOP, CW - 8.3 * 72, ParagraphStyle("b3", parent=body, fontSize=15, leading=20))
 
+
+BAD = colors.HexColor("#d4532a"); GOOD = colors.HexColor("#1a9e6e"); MUTE = colors.HexColor("#a8a7a2")
+R = 22
+
+
+def arrow(x1, y1, x2, y2, col=INK2, dash=False, label=None, lab_dx=0, lab_dy=4, w=1.6):
+    import math
+    c.saveState()
+    c.setStrokeColor(col); c.setFillColor(col); c.setLineWidth(w)
+    if dash:
+        c.setDash(4, 3)
+    a = math.atan2(y2 - y1, x2 - x1)
+    hx, hy = x2 - 9 * math.cos(a), y2 - 9 * math.sin(a)
+    c.line(x1, y1, hx, hy)
+    c.setDash()
+    pth = c.beginPath()
+    pth.moveTo(x2, y2)
+    pth.lineTo(hx + 4.5 * math.sin(a), hy - 4.5 * math.cos(a))
+    pth.lineTo(hx - 4.5 * math.sin(a), hy + 4.5 * math.cos(a))
+    pth.close()
+    c.drawPath(pth, fill=1, stroke=0)
+    if label:
+        c.setFont("Helvetica", 10.5)
+        c.drawCentredString((x1 + x2) / 2 + lab_dx, (y1 + y2) / 2 + lab_dy, label)
+    c.restoreState()
+
+
+def mark(x, y, ok):
+    c.saveState()
+    c.setStrokeColor(GOOD if ok else BAD); c.setLineWidth(2.4); c.setLineCap(1)
+    if ok:
+        c.line(x - 5, y + 4, x - 1.5, y); c.line(x - 1.5, y, x + 5, y + 9)
+    else:
+        c.line(x - 4, y, x + 4, y + 8); c.line(x - 4, y + 8, x + 4, y)
+    c.restoreState()
+
+
+def node(x, y, name, sub, kind):
+    """kind: leader | follower | frozen | stale"""
+    c.saveState()
+    fill = {"leader": ACC, "follower": colors.white, "frozen": TINT, "stale": colors.white}[kind]
+    stroke = {"leader": ACC, "follower": ACC, "frozen": MUTE, "stale": BAD}[kind]
+    c.setFillColor(fill); c.setStrokeColor(stroke); c.setLineWidth(2)
+    if kind == "frozen":
+        c.setDash(3, 2)
+    c.circle(x, y, R, fill=1, stroke=1)
+    c.setDash()
+    c.setFillColor(colors.white if kind == "leader" else (MUTE if kind == "frozen" else INK))
+    c.setFont("Helvetica-Bold", 17)
+    c.drawCentredString(x, y - 6, name)
+    c.setFillColor(BAD if kind == "stale" else INK2)
+    c.setFont("Helvetica", 11)
+    c.drawCentredString(x, y - R - 14, sub)
+    c.restoreState()
+
+
+def gateway(cx, y):
+    c.saveState()
+    c.setFillColor(TINT); c.setStrokeColor(INK2); c.setLineWidth(1)
+    c.roundRect(cx - 42, y - 13, 84, 26, 5, fill=1, stroke=1)
+    c.setFillColor(INK); c.setFont("Helvetica-Bold", 12)
+    c.drawCentredString(cx, y - 4, "gateway")
+    c.restoreState()
+
+
+# fencing diagram
+slide("Failover without split brain: fence, then promote", "Inventory core: how failover stays safe")
+PW = CW / 4
+TOP4 = TOP - 10
+GY, NY, CAP = TOP4 - 32, TOP4 - 122, TOP4 - 170
+capst = ParagraphStyle("cap4", parent=body, fontSize=12.5, leading=15.5, textColor=INK, spaceAfter=0)
+steps = [("1  Detect", "Leader A freezes. The gateway misses 3 heartbeats, 100 ms apart."),
+         ("2  Fence a majority", "Gateway asks every replica to move to epoch 6. B and C agree: a majority. Each epoch is granted only once, like a vote."),
+         ("3  Promote", "The most up-to-date fenced replica (B) becomes leader and commits a no-op. About 250 ms after the fault."),
+         ("4  Old leader wakes", "A still thinks it leads epoch 5. B and C refuse it, so none of its writes reaches a majority or is acked. A truncates its uncommitted tail and rejoins as a follower.")]
+for i, (hd, cap) in enumerate(steps):
+    x0 = M + i * PW
+    cx = x0 + PW / 2
+    xa, xb, xc = cx - 66, cx, cx + 66
+    if i:
+        c.setStrokeColor(RULE); c.setLineWidth(1); c.line(x0, TOP4 + 14, x0, CAP - 70)
+    c.setFillColor(ACC); c.setFont("Helvetica-Bold", 15); c.drawString(x0 + 10, TOP4, hd)
+    if i < 3:
+        gateway(cx, GY)
+    if i == 0:
+        node(xa, NY, "A", "leader · e5", "frozen")
+        node(xb, NY, "B", "e5", "follower"); node(xc, NY, "C", "e5", "follower")
+        arrow(cx - 20, GY - 13, xa + 8, NY + R + 2, MUTE, dash=True)
+        for k in range(3):
+            mark(cx - 52 + k * 11 - 4, GY - 40, False)
+        c.setFont("Helvetica", 10.5); c.setFillColor(INK2); c.drawString(cx - 10, GY - 44, "no reply ×3 (300 ms)")
+    elif i == 1:
+        node(xa, NY, "A", "frozen · e5", "frozen")
+        node(xb, NY, "B", "e6", "follower"); node(xc, NY, "C", "e6", "follower")
+        arrow(cx - 20, GY - 13, xa + 8, NY + R + 2, MUTE, dash=True)
+        arrow(cx, GY - 13, xb, NY + R + 2, ACC)
+        arrow(cx + 20, GY - 13, xc - 8, NY + R + 2, ACC)
+        c.setFont("Helvetica-Bold", 10.5); c.setFillColor(ACC); c.drawString(cx + 44, GY - 24, "fence e6")
+        mark(xb + R + 4, NY + R - 2, True); mark(xc + R + 4, NY + R - 2, True)
+    elif i == 2:
+        node(xa, NY, "A", "frozen · e5", "frozen")
+        node(xb, NY, "B", "leader · e6", "leader"); node(xc, NY, "C", "e6", "follower")
+        arrow(cx, GY - 13, xb, NY + R + 2, ACC, label="promote", lab_dx=-30, lab_dy=-2)
+        arrow(xb + R + 1, NY, xc - R - 1, NY, ACC, label="no-op", lab_dy=27)
+    else:
+        node(xa, NY + 22, "A", "", "stale")
+        c.setFont("Helvetica", 11); c.setFillColor(BAD); c.drawCentredString(xa, NY - 14, "stale · e5")
+        node(xb, NY, "B", "leader · e6", "leader"); node(xc, NY, "C", "e6", "follower")
+        arrow(xa + R - 2, NY + 30, xb - R + 2, NY + 8, BAD)
+        c.setFont("Helvetica", 11); c.setFillColor(BAD); c.drawString(x0 + 10, GY - 4, "A sends appends at e5:")
+        mark((xa + xb) / 2 + 8, NY + 24, False)
+        pth = c.beginPath(); pth.moveTo(xa + 14, NY + 22 + R - 4)
+        pth.curveTo(xa + 40, NY + 95, xc - 30, NY + 95, xc - 6, NY + R + 4)
+        c.setStrokeColor(BAD); c.setLineWidth(1.6); c.drawPath(pth, fill=0, stroke=1)
+        mark(cx + 30, NY + 78, False)
+    p = Paragraph(cap, capst)
+    _, h = p.wrap(PW - 20, H)
+    p.drawOn(c, x0 + 10, CAP - h)
+
+why = ParagraphStyle("why", parent=body, fontSize=14.5, leading=19, spaceAfter=3)
+y = bullets(["<b>Why it is safe:</b> a replica that accepted epoch 6 refuses anything from epoch 5, and any two majorities of 3 share a replica, so an old leader can never again reach a majority.",
+             f"<b>Measured on AWS:</b> promotion in {rng([x['promoted_after_ms'] for x in fo])} ms; <b>0 of {f0(sum(r['stale_leader_write_attempts'] for r in pr))}</b> writes sent to a resumed old leader were acknowledged; with 2 of 3 replicas down, promotion is refused."],
+            M, CAP - 78, CW, why)
+text(["Planned etcd leases; built fence-then-promote instead: same safety for our failure model, ~250 ms failover instead of a multi-second lease, no extra cluster. Cost: the gateway is the only coordinator."], M, y - 2, CW, small)
+
 # 6 E3 + E4
 ct = lambda m, k: A1["contention"][m][k] + A2["contention"][m][k]
 slide("E3 / E4 · Never sell a seat twice, even across a failover", "Experiments 3 and 4: consistency and failover")
+yb = img("figures/aws/e4_failover.png", M, TOP + 8, 7.8 * 72)
+text([f"E4: SIGKILL the shard-0 leader under load. Bookings on that shard stop for about {rng([x['client_gap_ms'] for x in fo])} ms, then resume on the new leader; the other shards never notice."],
+     M + 8.0 * 72, TOP - 0.1 * 72, CW - 8.0 * 72, ParagraphStyle("b6", parent=body, fontSize=15, leading=20))
+cell6 = ParagraphStyle("c6", parent=cell, fontSize=13.5, leading=16.5)
+cellb6 = ParagraphStyle("cb6", parent=cell6, fontName="Helvetica-Bold")
 table([["", "Result (two AWS runs)"],
        ["E3: 200 seats, 1,500 passengers at once", f"SkyReroute: <b>0</b> double-sold in 10 trials. Any-replica baseline: <b>{rng(ct('naive','double_sold_seats'))}</b> seats sold twice per trial"],
        ["E4: kill a shard leader under load", f"promoted in <b>{rng([x['promoted_after_ms'] for x in fo])} ms</b>; client gap {rng([x['client_gap_ms'] for x in fo])} ms; <b>0</b> lost of {f0(sum(x['acked_bookings'] for x in fo))}"],
        ["E4b: freeze the leader, resume it, write to it", f"<b>0 of {f0(sum(r['stale_leader_write_attempts'] for r in pr))}</b> stale-leader writes acknowledged; it rejoins in ≤{max(r['catchup_ms'] for r in pr)/1000:.1f} s"],
        ["E4b: kill 2 of 3 replicas", "promotion <b>refused</b> every time; that shard stops, the others keep booking"]],
-      M, TOP, [4.3 * 72, CW - 4.3 * 72])
-text(["Planned etcd leases; built <b>fence-then-promote</b> instead: same safety for our failure model, ~250 ms failover, no extra cluster. Cost: the gateway is a single coordinator."], M, 1.75 * 72, CW, small)
+      M, yb - 6, [4.1 * 72, CW - 4.1 * 72], cell6, cellb6)
 
 # 7 E5
 slide("E5 · Priority rebooking: fair by need, and someone pays", "Experiment 5: fairness")
