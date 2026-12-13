@@ -101,7 +101,7 @@ c.setFont("Helvetica", 24); c.setFillColor(INK2)
 c.drawString(1.2 * 72, H / 2 - 5, "A disruption-first airline booking service")
 c.setFont("Helvetica", 16)
 c.drawString(1.2 * 72, H / 2 - 60, "Ankit Baral · Soham Santra   |   CS6650 Building Scalable Distributed Systems · December 2026")
-c.drawString(1.2 * 72, H / 2 - 85, "github.com/anbaral/cs6650-final")
+c.drawString(1.2 * 72, H / 2 - 85, "github.com/anbaral/cs6650-bsds/tree/main/final-project")
 
 # 2 problem
 slide("Booking systems fail exactly when a hub melts down", "Why we built it")

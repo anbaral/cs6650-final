@@ -14,7 +14,7 @@ We built SkyReroute to treat that disruption as the main design case, and we mea
 
 | Component | Where |
 |---|---|
-| **Code** | This repository. Go, standard library only: `cmd/`, `internal/`. Experiment harness: `internal/bench`. Analysis: `analysis/`. AWS: `deploy/`. History: [commits](https://github.com/anbaral/cs6650-final/commits/main), [pull requests](https://github.com/anbaral/cs6650-final/pulls?q=is%3Apr) and [issues](https://github.com/anbaral/cs6650-final/issues?q=is%3Aissue) |
+| **Code** | This folder. Go, standard library only: `cmd/`, `internal/`. Experiment harness: `internal/bench`. Analysis: `analysis/`. AWS: `deploy/`. We developed it in a separate team repository (anbaral/cs6650-final: 15 commits, 9 reviewed pull requests, tracking issues); this folder is a copy of its final commit. |
 | **Project management** | [`report/final/SkyReroute_Project_Management.pdf`](report/final/SkyReroute_Project_Management.pdf): how we broke the problem down, plan vs. actual, who did what, design changes, problems we hit |
 | **Experiments report** (≤5 pages) | [`report/final/SkyReroute_Experiments_Report.pdf`](report/final/SkyReroute_Experiments_Report.pdf): E1–E7, each with purpose, tradeoff, results, analysis and limitations |
 | **Presentation slides** | [`report/final/SkyReroute_Slides.pdf`](report/final/SkyReroute_Slides.pdf) |
