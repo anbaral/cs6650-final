@@ -4,9 +4,12 @@
 #   deploy/aws-bench.sh up      # key pair, security group, 8 x c5.large across 3 AZs, agents
 #   deploy/aws-bench.sh run     # bench all on the load generator (background)
 #   deploy/aws-bench.sh status  # tail the bench log
-#   deploy/aws-bench.sh fetch   # copy results to results/aws
+#   deploy/aws-bench.sh seed [f] # copy a scaling.json (default results/aws/) so surge/failover/worstcase
+#                               # can run without re-running scaling
+#   deploy/aws-bench.sh fetch   # copy results (and bench.log) to results/$OUT
 #   deploy/aws-bench.sh down    # terminate everything this script created
 #
+# OUT=aws-final deploy/aws-bench.sh run ... keeps a new run apart from results/aws.
 # Uses whatever AWS credentials are in the environment. State (key, IPs) lives
 # in $STATE (default .aws-bench/, git-ignored). Layout: 6 shard hosts, host i in
 # zone i%3, so each shard's 3 replicas land in 3 different AZs; 1 gateway host;
@@ -20,6 +23,7 @@ REGION=${AWS_REGION:-us-west-2}
 STATE=${STATE:-.aws-bench}
 TYPE=${TYPE:-c5.large}
 TAG=skyreroute-bench
+OUT=${OUT:-aws}   # results folder: remote ~/$OUT, local results/$OUT
 export AWS_DEFAULT_REGION=$REGION
 mkdir -p "$STATE"
 SSH_OPTS=(-i "$STATE/key.pem" -o StrictHostKeyChecking=no -o UserKnownHostsFile="$STATE/known_hosts" -o ConnectTimeout=10 -o LogLevel=ERROR)
@@ -51,13 +55,15 @@ printf '* soft nofile 200000\n* hard nofile 200000\n' > /etc/security/limits.d/9
 EOF
   local ids=()
   for spec in shard0:a shard1:b shard2:c shard3:a shard4:b shard5:c gateway:a loadgen:a; do
-    local name=${spec%%:*} az=$REGION${spec##*:} subnet
+    local name=${spec%%:*} az=$REGION${spec##*:} subnet tags disk
+    tags='[{"ResourceType":"instance","Tags":[{"Key":"Project","Value":"'$TAG'"},{"Key":"Name","Value":"sky-'$name'"}]}]'
+    disk='[{"DeviceName":"/dev/xvda","Ebs":{"VolumeSize":8,"VolumeType":"gp3","DeleteOnTermination":true}}]'
     subnet=$(aws ec2 describe-subnets --filters Name=vpc-id,Values="$vpc" Name=availability-zone,Values="$az" Name=default-for-az,Values=true --query 'Subnets[0].SubnetId' --output text)
     ids+=("$(aws ec2 run-instances --image-id "$ami" --instance-type "$TYPE" --key-name $TAG --security-group-ids "$sg" \
       --subnet-id "$subnet" --associate-public-ip-address --instance-initiated-shutdown-behavior terminate \
       --user-data "file://$STATE/userdata.sh" \
-      --block-device-mappings 'DeviceName=/dev/xvda,Ebs={VolumeSize=8,VolumeType=gp3,DeleteOnTermination=true}' \
-      --tag-specifications "ResourceType=instance,Tags=[{Key=Project,Value=$TAG},{Key=Name,Value=sky-$name}]" \
+      --block-device-mappings "$disk" \
+      --tag-specifications "$tags" \
       --query 'Instances[0].InstanceId' --output text)")
   done
   aws ec2 wait instance-running --instance-ids "${ids[@]}"
@@ -76,14 +82,15 @@ EOF
 
 run() {
   local sh; sh=$(for i in 0 1 2 3 4 5; do priv shard$i; done | paste -sd, -)
-  rsh "$(pub loadgen)" "ulimit -n 200000; nohup ./skyreroute bench ${1:-all} -results aws -shard-hosts $sh -gateway-host $(priv gateway) >bench.log 2>&1 </dev/null & echo started"
+  rsh "$(pub loadgen)" "ulimit -n 200000; nohup ./skyreroute bench ${1:-all} -results $OUT -shard-hosts $sh -gateway-host $(priv gateway) >bench.log 2>&1 </dev/null & echo started"
 }
 
 case "${1:-}" in
   up) up ;;
   run) run "${2:-all}" ;;
   status) rsh "$(pub loadgen)" 'tail -5 bench.log' ;;
-  fetch) mkdir -p results/aws && scp -q "${SSH_OPTS[@]}" "ec2-user@$(pub loadgen):aws/*.json" results/aws/ && ls results/aws ;;
+  seed) rsh "$(pub loadgen)" "mkdir -p $OUT" && scp -q "${SSH_OPTS[@]}" "${2:-results/aws/scaling.json}" "ec2-user@$(pub loadgen):$OUT/scaling.json" && echo "seeded $OUT/scaling.json" ;;
+  fetch) mkdir -p "results/$OUT" && scp -q "${SSH_OPTS[@]}" "ec2-user@$(pub loadgen):$OUT/*.json" "ec2-user@$(pub loadgen):bench.log" "results/$OUT/" && ls "results/$OUT" ;;
   down)
     ids=$(aws ec2 describe-instances --filters Name=tag:Project,Values=$TAG Name=instance-state-name,Values=pending,running,stopping,stopped --query 'Reservations[].Instances[].InstanceId' --output text)
     [ -n "$ids" ] && aws ec2 terminate-instances --instance-ids $ids >/dev/null && aws ec2 wait instance-terminated --instance-ids $ids

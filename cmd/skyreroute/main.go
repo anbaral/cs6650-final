@@ -2,7 +2,7 @@
 //
 //	skyreroute shard   -id s0r0 -shard 0 -addr :7200 -peers http://...,http://... -leader
 //	skyreroute gateway -addr :7100 -groups "u1,u2,u3;u4,u5,u6" -admission -failover
-//	skyreroute bench   scaling|surge|contention|failover|rejoin|fairness|all [-quick] [-shard-hosts ip,ip,... -gateway-host ip]
+//	skyreroute bench   scaling|surge|contention|failover|rejoin|fairness|worstcase|all [-quick] [-shard-hosts ip,ip,... -gateway-host ip]
 //	skyreroute agent   -addr 0.0.0.0:7000   (process control for multi-machine runs)
 package main
 
@@ -93,9 +93,9 @@ func main() {
 		self, _ = filepath.Abs(self)
 		env := bench.Env{Bin: self, Results: *results, Quick: *quick}
 		run := map[string]func(){"scaling": env.Scaling, "surge": env.Surge, "contention": env.Contention,
-			"failover": env.Failover, "rejoin": env.Rejoin, "fairness": env.Fairness}
+			"failover": env.Failover, "rejoin": env.Rejoin, "fairness": env.Fairness, "worstcase": env.WorstCase}
 		if exp == "all" {
-			for _, k := range []string{"scaling", "surge", "contention", "failover", "rejoin", "fairness"} {
+			for _, k := range []string{"scaling", "surge", "contention", "failover", "rejoin", "fairness", "worstcase"} {
 				run[k]()
 			}
 			return
