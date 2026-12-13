@@ -10,8 +10,9 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 .venv/bin/python report/build_report.py          # -> report/SkyReroute_HW9_Project_Liftoff.pdf
 ```
 
-Single experiments: `bench scaling|surge|contention|failover|rejoin|fairness [-quick]`.
-(`surge`, `failover` and `rejoin` read capacity from `results/scaling.json`, so run `scaling` first.)
+Single experiments: `bench scaling|surge|contention|failover|rejoin|fairness|worstcase [-quick]`.
+(`surge`, `failover`, `rejoin` and `worstcase` read capacity from `<results>/scaling.json`, so run `scaling` first.)
+The combined worst case has its own plot script: `.venv/bin/python analysis/worstcase.py results/after-fixes figures` → `figures/e7_worstcase.png`.
 
 | Path | What |
 |---|---|
@@ -20,9 +21,11 @@ Single experiments: `bench scaling|surge|contention|failover|rejoin|fairness [-q
 | internal/client | booking client: idempotency keys, capped exponential backoff with full jitter |
 | internal/eventlog | in-memory event stream with consumer-group offsets (Kafka stand-in) |
 | internal/rebook | FCFS vs priority rebooking engine |
-| internal/bench | cluster launcher (kill / pause / resume / restart) + experiments E1–E5 and E4b `rejoin` (stale-leader fencing, restart catch-up, two-replica loss) with invariant audits |
+| internal/bench | cluster launcher (kill / pause / resume / restart) + experiments E1–E5, E4b `rejoin` (stale-leader fencing, restart catch-up, two-replica loss) and E7 `worstcase` (hot spot + surge + frozen leader + abandoned holds at once) with invariant audits |
 
 Local numbers use a simulated 5 ms durable-write delay per replica; absolute values are illustrative.
+
+Final-report write-ups for the inventory core (why fence-then-promote instead of etcd, E3, E4, E4b, E7): [`report/final/inventory_and_resilience.md`](report/final/inventory_and_resilience.md).
 
 ## Hardening after HW9 (Dec 1)
 
@@ -57,4 +60,4 @@ Regression runs after the changes (`results/after-fixes/`): contention (safe) 0 
 
 `deploy/aws-bench.sh up | run | status | fetch | down` runs the same experiments on EC2 with whatever AWS credentials are in the environment: 6 shard hosts (two per AZ across `us-west-2a/b/c`, so each shard's three replicas are in three different AZs), one gateway host and one load-generator host, all `c5.large`. The load generator runs `skyreroute bench ... -shard-hosts ... -gateway-host ...`, which starts, kills, pauses and restarts processes on the other machines through `skyreroute agent`. Every instance terminates itself after 3 hours as a cost cap.
 
-`results/aws/` holds the Dec 12 run (code at the merge of #3); `results/aws/rep2/` repeats scaling and surge. Figures: `.venv/bin/python analysis/plots.py results/aws figures/aws`. The full suite takes about 13 minutes; the whole session, including the repeat, ran 8 instances for about 22 minutes (roughly $0.30).
+`results/aws/` holds the Dec 12 run (code at the merge of #3); `results/aws/rep2/` repeats scaling and surge. `results/aws-final/` is a second full run on fresh instances that also includes E7 `worstcase` (`OUT=aws-final deploy/aws-bench.sh up|run all|fetch|down`; figures in `figures/aws-final/`). `OUT=<dir>` keeps a run apart from `results/aws/`, and `deploy/aws-bench.sh seed` copies an existing `scaling.json` to the load generator so a single capacity-dependent experiment can run without re-measuring. Figures: `.venv/bin/python analysis/plots.py results/aws figures/aws`. The full suite takes about 13 minutes; the whole session, including the repeat, ran 8 instances for about 22 minutes (roughly $0.30).
